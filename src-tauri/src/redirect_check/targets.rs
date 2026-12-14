@@ -68,6 +68,9 @@ impl Role {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Target {
+    /// Stable within one link: `official`, `candidate:<candidate id>`,
+    /// `manual-cn` or `manual-default`.
+    pub id: String,
     pub role: Role,
     pub label: String,
     pub url: String,
@@ -75,8 +78,9 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn new(role: Role, label: &str, url: &str) -> Self {
+    pub(super) fn new(id: &str, role: Role, label: &str, url: &str) -> Self {
         Self {
+            id: id.into(),
             role,
             label: label.into(),
             url: url.into(),
@@ -89,6 +93,9 @@ impl Target {
         self.primary = false;
         self
     }
+    fn cache_key(&self) -> CacheKey {
+        (self.role.resolution_key(), self.url.clone())
+    }
     fn host(&self) -> String {
         url::Url::parse(&self.url)
             .ok()
@@ -99,6 +106,7 @@ impl Target {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Checked {
+    pub id: String,
     pub role: Role,
     pub primary: bool,
     pub label: String,
@@ -112,6 +120,7 @@ pub(super) struct Checked {
 impl Checked {
     pub(super) fn to_json(&self) -> Value {
         json!({
+            "id": self.id,
             "role": self.role.as_str(),
             "primary": self.primary,
             "label": self.label,
@@ -285,6 +294,7 @@ pub(super) fn verdict(
         }
     };
     Checked {
+        id: target.id.clone(),
         role: target.role,
         primary: target.primary,
         label: target.label.clone(),
@@ -307,7 +317,7 @@ async fn check_one(
     pool_name: Option<&str>,
     fresh: bool,
 ) -> Checked {
-    let key = (target.role.resolution_key(), target.url.clone());
+    let key = target.cache_key();
     if !fresh {
         if let Some(mode) = cache.get(&key) {
             return verdict(target, &ProbeKind::Success, mode, pool_name);
@@ -335,8 +345,9 @@ async fn check_one(
     verdict(target, &kind, mode, pool_name)
 }
 
-/// Checks every target within `budget`; one still running then is unknown.
-/// `fresh` skips cached successes (see `check_one`).
+/// Checks every target within `budget`; one still running then is unknown
+/// and drops its cached success. `fresh` skips cached successes (see
+/// `check_one`).
 pub(super) async fn check_all(
     net: &dyn Connect,
     cache: &Cache,
@@ -365,7 +376,13 @@ pub(super) async fn check_all(
         .into_iter()
         .zip(targets)
         .map(|(slot, target)| {
-            slot.unwrap_or_else(|| verdict(target, &ProbeKind::Timeout, DnsMode::System, pool_name))
+            slot.unwrap_or_else(|| {
+                // Not answered in time (possibly a `fresh` request cut off):
+                // like any other non-success it drops an older success, so a
+                // later ordinary check asks again instead of reusing it.
+                cache.forget(&target.cache_key());
+                verdict(target, &ProbeKind::Timeout, DnsMode::System, pool_name)
+            })
         })
         .collect()
 }

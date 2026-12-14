@@ -21,14 +21,22 @@ export type Action = 'get_state' | 'token_template' | 'import_token' | 'rename_a
 export type DnsMode = 'system'|'public'|'mainland';
 /**
  * One target address checked by the automatic patrol. Only the host is reported, never the full address.
- * `primary`: the address visitors use now (the first enabled mainland address; always true for the
- * official link). Older backends omit it, which reads as primary.
+ * `id`: stable within the link (`candidate:<candidate id>`, `official`, `manual-cn`, `manual-default`);
+ * older backends omit it, and then `<role>:<host>` stands in.
+ * `primary`: the address visitors are normally sent to (the first enabled mainland address; always true
+ * for the official link). Older backends omit it, which reads as primary.
  */
-export type RedirectTargetCheck = {role:'mainland'|'official';label:string;host:string;status:'passed'|'failed'|'unknown';reason:string;message:string;dnsMode:DnsMode;primary?:boolean};
+export type RedirectTargetCheck = {id?:string;role:'mainland'|'official';label:string;host:string;status:'passed'|'failed'|'unknown';reason:string;message:string;dnsMode:DnsMode;primary?:boolean};
 /** Payload of `check_link_redirect`. `fresh` skips the backend's short-lived cache of addresses that opened fine. */
 export type RedirectCheckRequest = {domainId:string;slug:string;fresh?:true};
-/** `part` says where a problem is: the short link's own redirect, or one of its target addresses. */
-export type RedirectCheck = {status:'passed'|'failed'|'unknown';message:string;reason?:string;checkedAt:string;dnsMode:DnsMode;part?:'redirect'|'target'|null;targets?:RedirectTargetCheck[];poolId?:string|null;poolName?:string|null};
+/**
+ * `status`/`part`/`reason`/`message` sum the whole check up: where the problem is, the short link's own
+ * redirect or one of its target addresses. `redirectStatus`/`redirectReason` are the redirect step's own
+ * verdict, and each entry of `targets` carries its own; when the redirect failed the targets were not
+ * checked and `targets` is empty. Older backends omit the redirect fields.
+ */
+export type RedirectCheck = {status:'passed'|'failed'|'unknown';message:string;reason?:string;checkedAt:string;dnsMode:DnsMode;part?:'redirect'|'target'|null;targets?:RedirectTargetCheck[];poolId?:string|null;poolName?:string|null;
+  redirectStatus?:'passed'|'failed'|'unknown';redirectReason?:string|null};
 
 export type ClickStatsDays = 1 | 7 | 30;
 export type ClickStatsStatus = 'ready' | 'disabled' | 'no_data' | 'permission_denied' | 'unavailable';

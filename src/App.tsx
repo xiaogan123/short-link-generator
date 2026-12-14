@@ -347,6 +347,7 @@ export default function App() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [planDetails, setPlanDetails] = useState<string[]>([]);
   const [planKind, setPlanKind] = useState("");
+  const planPoolId = useRef("");
   const [migrationAccountId, setMigrationAccountId] = useState<string | null>(null);
   const [tokenOpen, setTokenOpenState] = useState(false);
   const tokenDialogOpen = useRef(false);
@@ -730,6 +731,9 @@ export default function App() {
     );
     if (next && shouldAccept()) {
       setPlanKind(kind);
+      // Which 平台地址 the plan writes to the cloud: its links are checked again once it is applied.
+      planPoolId.current = kind === "save_pool" ? String((fields.pool as Pool | undefined)?.id || "")
+        : kind === "resume_pool_sync" ? String(fields.poolId || "") : "";
       if (kind === "save_link") {
         const domain = domainById.get(String(fields.domainId));
         const pool = state.pools?.find((p) => p.id === fields.poolId);
@@ -921,6 +925,7 @@ export default function App() {
         }
         setPoolHealth({});
         if (appliedKind === "save_pool") setPoolSavedRevision((n) => n + 1);
+        if ((appliedKind === "save_pool" || appliedKind === "resume_pool_sync") && planPoolId.current) redirectMonitor.recheckPool(planPoolId.current);
         setPlan(null);
         if (appliedKind === "migrate_credentials") {
           setMigrationAccountId(null);

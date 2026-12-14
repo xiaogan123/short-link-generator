@@ -948,10 +948,11 @@ async fn adopted_leftover_route_with_old_links_keeps_the_record() {
     }
 }
 
-/// The plain first add of a host (no prefix config, no route of this tool)
-/// does not list link keys: its request count stays as it was.
+/// A plain add of a host on an account that already has its KV (no prefix
+/// config, no route of this tool) lists the host's link keys exactly once,
+/// before anything is written; with none left nothing else changes.
 #[tokio::test]
-async fn fresh_domain_add_does_not_list_link_keys() {
+async fn plain_domain_add_lists_link_keys_once_before_writing() {
     let (server, mut backend, _guard) = fixture().await;
     mount_domain_checks(&server, json!([])).await;
     mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
@@ -972,11 +973,105 @@ async fn fresh_domain_add_does_not_list_link_keys() {
         .await;
     add_example_domain(&mut backend).await.unwrap();
     assert_eq!(backend.db.domains[0].route_id, "route-new");
-    assert!(!requests(&server)
-        .await
+    let all = requests(&server).await;
+    let lists: Vec<usize> = all
         .iter()
-        .any(|r| r.url.path() == KEYS_PATH));
+        .enumerate()
+        .filter(|(_, r)| r.url.path() == KEYS_PATH)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(lists.len(), 1);
+    assert!(all[lists[0]]
+        .url
+        .query_pairs()
+        .any(|(k, v)| k == "prefix" && v == "l:example.com:"));
+    let first_write = all
+        .iter()
+        .position(|r| matches!(r.method.as_str(), "PUT" | "POST" | "DELETE"))
+        .unwrap();
+    assert!(lists[0] < first_write);
     assert!(backend.db.pending_operations.is_empty());
+    assert!(saved(&backend).pending_operations.is_empty());
+}
+
+/// Links of an earlier setup of the host are still in the cloud while its
+/// prefix config and route are gone (a removal could not read them, or the
+/// cloud showed them late). Once the new config is written they serve again,
+/// whatever the directory. The add goes on and keeps its record with the
+/// note that sends the user to recovery, so they show up in this computer's
+/// list and can be deleted there.
+#[tokio::test]
+async fn plain_domain_add_over_leftover_links_keeps_a_record_naming_them() {
+    let (server, mut backend, _guard) = fixture().await;
+    mount_domain_checks(&server, json!([])).await;
+    mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+    mount_host_links(
+        &server,
+        ok(json!([{"name":"l:example.com:old1"},{"name":"l:example.com:old2"}])),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(CONFIG_PATH))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(CONFIG_PATH))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(ROUTES_PATH))
+        .respond_with(ok(json!({"id":"route-new"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    add_example_domain(&mut backend).await.unwrap();
+    assert_eq!(backend.db.domains.len(), 1);
+    assert_eq!(backend.db.domains[0].route_id, "route-new");
+    for db in [&backend.db, &saved(&backend)] {
+        assert_eq!(db.pending_operations.len(), 1);
+        let entry = &db.pending_operations[0];
+        assert!(entry.starts_with("添加域名 example.com ("), "{entry}");
+        assert!(
+            entry.ends_with("：云端还留着这个主机名以前的 2 条短链接，现在重新生效了，本机列表里还看不到。请到该账户的「管理账户」点「从 Cloudflare 找回配置」把它们找回来"),
+            "{entry}"
+        );
+    }
+}
+
+/// Listing the host's leftover links fails: the add stops before any journal
+/// or write and says it can be tried again.
+#[tokio::test]
+async fn plain_domain_add_stops_without_writing_when_leftover_links_cannot_be_listed() {
+    for status in [500_u16, 503] {
+        let (server, mut backend, _guard) = fixture().await;
+        backend.persist().unwrap();
+        let before = backend.database_snapshot();
+        let before_disk = fs::read(&backend.path).unwrap();
+        mount_domain_checks(&server, json!([])).await;
+        mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+        mount_host_links(&server, ResponseTemplate::new(status)).await;
+        Mock::given(method("GET"))
+            .and(path(CONFIG_PATH))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let error = add_example_domain(&mut backend).await.unwrap_err();
+        assert!(
+            error.starts_with("没能确认云端是否还留着这个主机名以前的短链接："),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("。本次没有做任何改动，请稍后再点一次「添加域名」"),
+            "{error}"
+        );
+        assert!(error.contains(&format!("HTTP {status}")), "{error}");
+        assert_eq!(backend.database_snapshot(), before);
+        assert_eq!(fs::read(&backend.path).unwrap(), before_disk);
+        assert!(writes(&requests(&server).await).is_empty(), "{status}");
+    }
 }
 
 #[tokio::test]
@@ -1242,6 +1337,8 @@ async fn uncertain_route_create_looks_for_the_route_before_deciding() {
             .mount(&server)
             .await;
         mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+        // No links of an earlier setup of the host.
+        mount_host_links(&server, ok(json!([]))).await;
         Mock::given(method("GET"))
             .and(path(CONFIG_PATH))
             .respond_with(ResponseTemplate::new(404))

@@ -14,9 +14,14 @@ export const BUSY_BACKOFF_MS = [60_000, 3 * 60_000, 10 * 60_000] as const;
 /**
  * A failure counts toward a confirmation only if it was seen failing no more than this long
  * before (measured with the sleep-safe elapsed clock). Older ones start over as a first sighting.
- * While a recheck is being retried after "could not check", the failure does not expire.
  */
 export const FAULT_VALID_MS = 10 * 60_000;
+/**
+ * While a recheck is being retried after "could not check", the first failure stays usable
+ * however long the retries wait, but never longer than this after that first failure
+ * (sleep included), so a failure from before a long sleep is not confirmed by one after it.
+ */
+export const FAULT_RETRY_MAX_MS = 60 * 60_000;
 /** A recheck that could not finish is tried again after 1, 3, then 10 minutes, at most this many times. */
 export const CONFIRM_RETRY_MS = [60_000, 3 * 60_000, 10 * 60_000] as const;
 export const CONFIRM_RETRY_LIMIT = 5;
@@ -29,18 +34,21 @@ const legacyCompletionKey = `${preferenceKey}-completed-at`;
 const completionKey = `${legacyCompletionKey}-v2`;
 
 type Phase = 'healthy' | 'pending' | 'alert' | 'attention';
-/** A failed target address of one link: what the alert window groups by. */
-export type MonitorIssue = Pick<RedirectTargetCheck,'role'|'label'|'host'|'reason'|'primary'>;
+/** A failed target address of one link: what the alert window groups by. `id` is the stable target id. */
+export type MonitorIssue = Pick<RedirectTargetCheck,'role'|'label'|'host'|'reason'|'primary'> & {id?:string};
 /**
- * One distinct problem of a link: its redirect (`redirect:<reason>`) or one target address
- * (`target:<role>:<host>:<reason>`). Confirmation and "already shown" are tracked per problem,
- * so a different problem never rides on an earlier one's first sighting.
+ * A problem at one place of a link: its redirect (`redirect`) or one target address
+ * (`target:<target id>`). Confirmation, recovery and "already shown" are tracked per place,
+ * so a problem never rides on another address's sighting; a different reason at the same
+ * place is the same problem with new details (`reason`, `message`, `issue`).
+ * `poolId`/`poolName`: the 平台地址 the link followed when it failed.
  * Times are on the hook's elapsed clock.
  */
-export type MonitorFault = {signature:string; part:'redirect'|'target'; issue?:MonitorIssue; message:string;
+export type MonitorFault = {signature:string; part:'redirect'|'target'; issue?:MonitorIssue; message:string; reason?:string;
+  poolId?:string|null; poolName?:string|null;
   /** Seen failing twice in a row, the second time at least the confirmation delay after the first. */
   confirmed:boolean;
-  /** Failed in the latest result. A confirmed problem whose address could not be checked stays, inactive, until it passes. */
+  /** Failed in the latest result. A problem whose place could not be checked stays, inactive, until it is seen passing. */
   active:boolean; firstFailedAt:number; lastFailedAt:number};
 export type MonitorRecord = { identity:string; phase:Phase; checkedAt:string; message:string; dnsMode:DnsMode;
   /** Some confirmed problem has not been seen passing since. */
@@ -66,19 +74,24 @@ export function monitorKey(link:Link) { return JSON.stringify([link.domainId, li
 function domainIdentity(domain?:Domain) {
   return domain && [domain.id,domain.accountId,domain.zoneId,domain.host,domain.prefix,domain.routeId];
 }
-function poolIdentity(pool?:Pool) {
-  return pool && [pool.updated,pool.official,pool.candidates.filter(item => item.enabled).map(item => [item.id,item.prefix,item.suffix])];
+// The sync state is part of it: when an unfinished sync completes (or a save writes the cloud copy
+// again and its status changes), the links following the 平台地址 are checked again, so an old
+// "missing in the cloud" alert does not stay until the next round. Each change causes one check.
+function poolIdentity(pool:Pool|undefined, pendingActions:State['pendingActions']) {
+  return pool && [pool.updated,pool.official,pool.candidates.filter(item => item.enabled).map(item => [item.id,item.prefix,item.suffix]),
+    (pool.syncStatus || []).map(item => [item.accountId,item.status]),
+    (pendingActions || []).some(action => action.kind === 'resume_pool_sync' && action.poolId === pool.id)];
 }
 function linkIdentity(link:Link, domain:unknown, pool:unknown) {
   return JSON.stringify([domain,link.domainId,link.slug,link.updated,link.poolId,link.code,link.cnUrl,link.defaultUrl,pool]);
 }
 export function monitorIdentity(link:Link, state:State):string {
-  return linkIdentity(link,domainIdentity(state.domains.find(item => item.id === link.domainId)),poolIdentity(state.pools?.find(item => item.id === link.poolId)));
+  return linkIdentity(link,domainIdentity(state.domains.find(item => item.id === link.domainId)),poolIdentity(state.pools?.find(item => item.id === link.poolId),state.pendingActions));
 }
 function indexState(state:State) {
   const domains = new Map(state.domains.map(domain => [domain.id,domain]));
   const domainIdentities = new Map(state.domains.map(domain => [domain.id,domainIdentity(domain)]));
-  const poolIdentities = new Map(state.pools?.map(pool => [pool.id,poolIdentity(pool)]));
+  const poolIdentities = new Map(state.pools?.map(pool => [pool.id,poolIdentity(pool,state.pendingActions)]));
   return new Map(state.links.map(link => [monitorKey(link),{
     link,domain:domains.get(link.domainId),identity:linkIdentity(link,domainIdentities.get(link.domainId),poolIdentities.get(link.poolId || '')),
   }] satisfies [string,IndexedLink]));
@@ -110,7 +123,7 @@ function validTarget(value:unknown):value is RedirectTargetCheck {
   const item = value as Partial<RedirectTargetCheck>;
   return (item.role === 'mainland' || item.role === 'official') && statuses.includes(item.status) && dnsModes.includes(item.dnsMode) &&
     typeof item.label === 'string' && typeof item.host === 'string' && typeof item.reason === 'string' && typeof item.message === 'string' &&
-    (item.primary === undefined || item.primary === null || typeof item.primary === 'boolean');
+    (item.primary === undefined || item.primary === null || typeof item.primary === 'boolean') && optionalText(item.id);
 }
 function validReport(value:unknown):value is RedirectCheck {
   if (!value || typeof value !== 'object') return false;
@@ -118,31 +131,43 @@ function validReport(value:unknown):value is RedirectCheck {
   return statuses.includes(item.status) &&
     typeof item.message === 'string' && typeof item.checkedAt === 'string' && Number.isFinite(Date.parse(item.checkedAt)) &&
     dnsModes.includes(item.dnsMode) && (item.part === undefined || item.part === null || item.part === 'redirect' || item.part === 'target') &&
-    (item.targets === undefined || (Array.isArray(item.targets) && item.targets.every(validTarget))) && optionalText(item.poolId) && optionalText(item.poolName);
+    (item.targets === undefined || (Array.isArray(item.targets) && item.targets.every(validTarget))) && optionalText(item.poolId) && optionalText(item.poolName) &&
+    (item.redirectStatus === undefined || statuses.includes(item.redirectStatus)) && optionalText(item.redirectReason);
 }
 const defaultCheck:CheckFn = (domainId,slug,fresh) =>
   dispatch<RedirectCheck>('check_link_redirect',(fresh ? {domainId,slug,fresh:true} : {domainId,slug}) satisfies RedirectCheckRequest);
 
-type FoundFault = Pick<MonitorFault,'signature'|'part'|'issue'|'message'>;
-/** The distinct problems in one failed result, by signature. */
-function failedFaults(result:RedirectCheck):Map<string,FoundFault> {
-  const found = new Map<string,FoundFault>();
-  if (result.status !== 'failed') return found;
-  if (result.part === 'target') {
-    for (const item of result.targets || []) {
-      if (item.status !== 'failed') continue;
-      const signature = `target:${item.role}:${item.host}:${item.reason}`;
-      const issue:MonitorIssue = {role:item.role,label:item.label,host:item.host,reason:item.reason};
-      if (typeof item.primary === 'boolean') issue.primary = item.primary;
-      found.set(signature,{signature,part:'target',issue,message:item.message});
-    }
-    if (found.size) return found;
+/** What one result says about one place of a link: its redirect or one target address. */
+type Observation = Pick<MonitorFault,'signature'|'part'|'issue'|'message'|'reason'> & {status:RedirectCheck['status']};
+const rank = {passed:0,unknown:1,failed:2} as const;
+/**
+ * Splits a result into its places. `whole` means nothing was checked (the call failed, the
+ * report was invalid, the domain is missing). Older backends without `redirectStatus` or
+ * target `id`s are read as: the redirect failed or could not be checked when `part` is not
+ * 'target', otherwise it passed; a target without an id is known by `<role>:<host>`.
+ */
+function observe(result:RedirectCheck):{whole:boolean;items:Map<string,Observation>} {
+  const items = new Map<string,Observation>();
+  const targets = result.targets || [];
+  if (result.redirectStatus === undefined && result.status === 'unknown' && !result.part && !targets.length) return {whole:true,items};
+  const redirectStatus = result.redirectStatus ?? (result.part === 'target' ? 'passed' : result.status);
+  items.set('redirect',{signature:'redirect',part:'redirect',status:redirectStatus,message:result.message,
+    reason:(result.redirectStatus === undefined ? result.reason : result.redirectReason) ?? undefined});
+  for (const item of targets) {
+    const signature = `target:${item.id || `${item.role}:${item.host}`}`;
+    const issue:MonitorIssue = {role:item.role,label:item.label,host:item.host,reason:item.reason};
+    if (typeof item.primary === 'boolean') issue.primary = item.primary;
+    if (item.id) issue.id = item.id;
+    const seen = items.get(signature);
+    // Two entries under one fallback id (same host on an older backend): the worse one counts,
+    // and a primary address is not described as a backup.
+    if (seen && (rank[seen.status] > rank[item.status] || (rank[seen.status] === rank[item.status] && seen.issue?.primary !== false))) continue;
+    items.set(signature,{signature,part:'target',status:item.status,issue,message:item.message,reason:item.reason});
   }
-  // A redirect failure, or a target failure the report did not itemize.
-  const part = result.part === 'target' ? 'target' : 'redirect';
-  const signature = `${part}:${result.reason || ''}`;
-  found.set(signature,{signature,part,message:result.message});
-  return found;
+  // A target failure the report did not itemize.
+  if (result.status === 'failed' && result.part === 'target' && ![...items.values()].some(item => item.part === 'target' && item.status === 'failed'))
+    items.set('target:',{signature:'target:',part:'target',status:'failed',message:result.message,reason:result.reason});
+  return {whole:false,items};
 }
 
 export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Options) {
@@ -169,7 +194,7 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
   const busyTimer = useRef<number|undefined>(undefined);
   const [clockView,setClockView] = useState({elapsed:0,wall:Date.now()});
   const clock = useRef({elapsed:0,wall:Date.now(),monotonic:performance.now()});
-  const indexed = useMemo(() => indexState(state),[state.links,state.domains,state.pools]);
+  const indexed = useMemo(() => indexState(state),[state.links,state.domains,state.pools,state.pendingActions]);
   const indexRef = useRef(indexed);
   const previousScope = useRef<Map<string,IndexedLink>|null>(null);
   const checkRef = useRef(check);
@@ -289,67 +314,85 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
     busyResults.current.delete(key);
     busyStreak.current = 0;
     const previous = recordsRef.current[key];
-    const earlier = previous?.identity === expectedIdentity ? previous.faults || [] : [];
+    const same = previous?.identity === expectedIdentity ? previous : undefined;
+    const earlier = same?.faults || [];
     const now = sampleClock().elapsed;
-    let faults:MonitorFault[];
-    if (result.status === 'passed') faults = [];
-    // Not checked to an answer: nothing is confirmed or recovered.
-    else if (result.status === 'unknown') faults = earlier.map(fault => ({...fault,active:false}));
-    else {
-      const found = failedFaults(result);
-      // While a recheck is being retried after "could not check", the first sighting does not
-      // expire however long the retries take (this answer may come from that retry or from a round in between).
-      const retrying = (stage === 'confirm' && attempts > 0) || (confirmations.current.get(key)?.attempts ?? 0) > 0;
-      faults = [...found.values()].map(item => {
-        const old = earlier.find(fault => fault.signature === item.signature);
-        const valid = !!old && (old.confirmed || retrying || now - old.lastFailedAt <= FAULT_VALID_MS);
-        const firstFailedAt = valid ? old.firstFailedAt : now;
-        // A quick repeat (e.g. a manual run seconds later) is not a second sighting yet.
-        const confirmed = valid && (old.confirmed || now - firstFailedAt >= confirmDelay);
-        return {...item,confirmed,active:true,firstFailedAt,lastFailedAt:now};
-      });
-      // A confirmed problem at an address that did not get an answer this time (or was not reached,
-      // because the redirect failed first) has not recovered. Anything else not seen again is gone.
-      for (const old of earlier) {
-        if (found.has(old.signature) || !old.confirmed || old.part !== 'target' || !old.issue) continue;
-        const target = result.part === 'target' ? result.targets?.find(item => item.role === old.issue!.role && item.host === old.issue!.host) : undefined;
-        if (!target || target.status === 'unknown') faults.push({...old,active:false});
+    // A synthesized result (failed call, invalid report) carries no 平台地址; keep the link's.
+    const poolId = result.poolId !== undefined ? result.poolId : same?.poolId ?? entry.link.poolId ?? null;
+    const poolName = result.poolName !== undefined ? result.poolName : same?.poolName ?? null;
+    const {whole,items} = observe(result);
+    // While a recheck is being retried after "could not check", the first failure stays usable
+    // (this answer may come from that retry or from a round in between), up to FAULT_RETRY_MAX_MS.
+    const retrying = (stage === 'confirm' && attempts > 0) || (confirmations.current.get(key)?.attempts ?? 0) > 0;
+    let faults:MonitorFault[] = [];
+    // Places this result could not answer for: they neither fail nor recover.
+    const unchecked = new Set<string>();
+    let anyUnchecked = whole;
+    for (const item of items.values()) {
+      const old = earlier.find(fault => fault.signature === item.signature);
+      if (item.status === 'passed') continue;
+      if (item.status === 'unknown') {
+        anyUnchecked = true;
+        unchecked.add(item.signature);
+        if (old) faults.push({...old,active:false});
+        continue;
+      }
+      const valid = !!old && (old.confirmed || now - old.lastFailedAt <= FAULT_VALID_MS || (retrying && now - old.firstFailedAt <= FAULT_RETRY_MAX_MS));
+      const firstFailedAt = valid ? old.firstFailedAt : now;
+      // A quick repeat (e.g. a manual run seconds later) is not a second sighting yet.
+      const confirmed = valid && (old.confirmed || now - firstFailedAt >= confirmDelay);
+      faults.push({signature:item.signature,part:item.part,issue:item.issue,message:item.message,reason:item.reason,poolId,poolName,
+        confirmed,active:true,firstFailedAt,lastFailedAt:now});
+    }
+    // Not in this result at all: the redirect failed so the targets were not opened, or nothing
+    // was checked. (A result that passed as a whole has nothing failing or unanswered left.)
+    for (const old of earlier) {
+      if (items.has(old.signature) || result.status === 'passed') continue;
+      anyUnchecked = true;
+      unchecked.add(old.signature);
+      faults.push({...old,active:false});
+    }
+    // Rechecks: due a minute after the earliest unconfirmed failure (a repeat in between does not
+    // push it back). An unconfirmed failure whose place could not be checked is retried after
+    // 1, 3, then 10 minutes, at most CONFIRM_RETRY_LIMIT times; then it is dropped.
+    let confirmDelayMs:number|undefined;
+    let confirmAttempts = 0;
+    let gaveUp = false;
+    if (faults.some(fault => !fault.confirmed && !fault.active)) {
+      const next = (stage === 'confirm' ? attempts : confirmations.current.get(key)?.attempts ?? 0) + 1;
+      if (next <= CONFIRM_RETRY_LIMIT) {
+        confirmDelayMs = CONFIRM_RETRY_MS[Math.min(next - 1,CONFIRM_RETRY_MS.length - 1)];
+        confirmAttempts = next;
+      } else {
+        faults = faults.filter(fault => fault.confirmed || fault.active);
+        gaveUp = true;
       }
     }
-    const waiting = () => faults.filter(fault => !fault.confirmed);
-    if (result.status === 'passed') { clearConfirmation(key); clearRetry(key); }
-    else if (result.status === 'failed') {
-      clearRetry(key);
-      const unconfirmed = waiting();
-      if (!unconfirmed.length) clearConfirmation(key);
-      // Due a minute after the earliest unconfirmed sighting; a repeat in between does not push it back.
-      else schedule(confirmations.current,confirmationTimers.current,key,expectedIdentity,
-        Math.max(0,Math.min(...unconfirmed.map(fault => fault.firstFailedAt)) + confirmDelay - now),0);
-    } else if (stage === 'confirm') {
-      const next = attempts + 1;
-      if (next <= CONFIRM_RETRY_LIMIT && waiting().length) schedule(confirmations.current,confirmationTimers.current,key,expectedIdentity,
-        CONFIRM_RETRY_MS[Math.min(next - 1,CONFIRM_RETRY_MS.length - 1)],next);
-      // Given up: the link stays 需关注 until the next round.
-      else faults = faults.filter(fault => fault.confirmed);
-    } else if (!confirmations.current.has(key)) {
-      faults = faults.filter(fault => fault.confirmed);
-      // A missing domain is a local setting; trying again would not change it.
-      if (result.reason !== 'domain_missing') {
-        if (stage === 'retry') {
-          if (attempts < UNKNOWN_RETRY_MS.length) schedule(retries.current,retryTimers.current,key,expectedIdentity,UNKNOWN_RETRY_MS[attempts],attempts + 1);
-        } else if (!retries.current.has(key)) schedule(retries.current,retryTimers.current,key,expectedIdentity,UNKNOWN_RETRY_MS[0],1);
-      }
+    const failing = faults.filter(fault => !fault.confirmed && fault.active);
+    if (failing.length) {
+      const due = Math.max(0,Math.min(...failing.map(fault => fault.firstFailedAt)) + confirmDelay - now);
+      confirmDelayMs = confirmDelayMs === undefined ? due : Math.min(confirmDelayMs,due);
     }
-    // Otherwise a recheck is already queued for this link; it decides.
-    const phase:Phase = result.status === 'passed' ? 'healthy'
-      : faults.some(fault => fault.confirmed && fault.active) ? 'alert'
-        : faults.some(fault => !fault.confirmed) ? 'pending' : 'attention';
-    const issues = result.status === 'failed' && result.part === 'target'
-      ? [...failedFaults(result).values()].flatMap(fault => fault.issue ? [fault.issue] : []) : [];
+    // Worked out from this result alone: a recheck queued for a problem that has since passed is not kept.
+    if (confirmDelayMs === undefined) clearConfirmation(key);
+    else schedule(confirmations.current,confirmationTimers.current,key,expectedIdentity,confirmDelayMs,confirmAttempts);
+    // Other places that could not be checked are tried again after 5, 15 and 60 minutes,
+    // whatever else this result found. A recheck being retried covers them (it checks the
+    // whole link); after it gives up the link waits for the next round. A missing domain is a
+    // local setting that trying again would not change.
+    const coveredByRecheck = confirmAttempts > 0 || gaveUp;
+    if (!anyUnchecked || coveredByRecheck || result.reason === 'domain_missing') clearRetry(key);
+    else if (stage === 'retry') {
+      if (attempts < UNKNOWN_RETRY_MS.length) schedule(retries.current,retryTimers.current,key,expectedIdentity,UNKNOWN_RETRY_MS[attempts],attempts + 1);
+    } else if (!retries.current.has(key)) schedule(retries.current,retryTimers.current,key,expectedIdentity,UNKNOWN_RETRY_MS[0],1);
+    const phase:Phase = faults.some(fault => fault.confirmed && fault.active) ? 'alert'
+      : faults.some(fault => !fault.confirmed) ? 'pending'
+        : anyUnchecked || faults.length ? 'attention' : 'healthy';
+    const issues = [...items.values()].flatMap(item => item.status === 'failed' && item.issue ? [item.issue] : []);
     save(key,{identity:expectedIdentity,phase,checkedAt:result.checkedAt,message:result.message,dnsMode:result.dnsMode,
       unresolvedAlert:faults.some(fault => fault.confirmed),faults,
-      part:result.part ?? null,reason:result.reason,poolId:result.poolId ?? null,poolName:result.poolName ?? null,issues});
-    return result.status === 'passed';
+      part:result.part ?? null,reason:result.reason,poolId,poolName,issues});
+    return phase === 'healthy';
   };
   const hasWork = () => {
     if (backingOff()) return false;
@@ -481,7 +524,35 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
     setEnabledState(value);
     if (value) window.setTimeout(() => void drainRef.current(),0);
   },[]);
-  const runNow = useCallback(() => { if (!running.current && canStart()) { dueAt.current = 0; manualRun.current = true; clearBusyWait(); void drainRef.current(); } },[]);
+  // "立即巡检" always starts a whole new round (every link, without the success cache); what was
+  // left of an interrupted round is dropped rather than continued with older results.
+  const runNow = useCallback(() => { if (!running.current && canStart()) { dueAt.current = 0; resumeRound.current = false; manualRun.current = true; clearBusyWait(); void drainRef.current(); } },[]);
+
+  // After a 平台地址 was saved or its unfinished sync was completed, its links are checked again
+  // at once: saving without changes rewrites the cloud copy but may leave the fingerprint as it
+  // was. Their earlier results are dropped, so a problem the save fixed is not kept until the
+  // next round, and one it did not fix is confirmed (and shown) anew.
+  const recheckPool = useCallback((poolId:string) => {
+    if (!poolId || !gateRef.current.enabled) return;
+    const next = {...recordsRef.current};
+    let any = false;
+    for (const [key,item] of indexRef.current) {
+      if (item.link.poolId !== poolId) continue;
+      any = true;
+      changed.current.set(key,item.identity);
+      requestSequence.current[key] = (requestSequence.current[key] || 0) + 1;
+      clearConfirmation(key);
+      clearRetry(key);
+      recordTimes.current.delete(key);
+      delete next[key];
+    }
+    if (!any) return;
+    restoredSuccess.current = null;
+    writeCompletion(null);
+    recordsRef.current = next;
+    setRecords(next);
+    window.setTimeout(() => void drainRef.current(),0);
+  },[]);
 
   useEffect(() => {
     mounted.current = true;
@@ -600,5 +671,5 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
   const waitingForBackend = enabled && busyUntil.current > clockView.elapsed;
   const nextDue = Math.max(busyUntil.current,Math.min(changed.current.size ? clockView.elapsed : Infinity,dueAt.current,...[...confirmations.current.values(),...retries.current.values()].map(item => item.due)));
   const nextCheckAt = enabled && indexed.size > 0 ? new Date(clockView.wall + Math.max(0,nextDue - clockView.elapsed)).toISOString() : null;
-  return {enabled,setEnabled,runNow,active,runKind,progress,lastCompletion,nextCheckAt,getRecord,summary,alerts,alertKeys,unresolved,resultStatus,previousRunAt,waitingForBackend,online:isOnline(),ready,pendingChanges:changed.current.size,totalLinks:indexed.size};
+  return {enabled,setEnabled,runNow,recheckPool,active,runKind,progress,lastCompletion,nextCheckAt,getRecord,summary,alerts,alertKeys,unresolved,resultStatus,previousRunAt,waitingForBackend,online:isOnline(),ready,pendingChanges:changed.current.size,totalLinks:indexed.size};
 }

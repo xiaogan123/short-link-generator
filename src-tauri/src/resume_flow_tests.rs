@@ -1227,6 +1227,113 @@ async fn pool_sync_refused_after_another_account_was_written_keeps_its_records()
     }
 }
 
+/// Saving a 平台地址 again without a change (the way out for a missing cloud
+/// copy): the first account already holds this very copy and is not
+/// written, the second account's first real write is refused. Nothing in the
+/// cloud changed, so nothing is left behind that would block a later import
+/// or recovery: the save is undone here like any refused first write.
+#[tokio::test]
+async fn unchanged_pool_save_refused_at_its_first_real_write_leaves_no_record() {
+    let (server, mut backend, _guard) = fixture().await;
+    let mut second = backend.db.accounts[0].clone();
+    second.id = "acct2".into();
+    second.label = "账号 2".into();
+    second.resources = Some(Resources {
+        script: "edge-two".into(),
+        namespace: "ns2".into(),
+    });
+    backend.db.accounts.push(second);
+    keyring_set("acct2", "token", "second-test-token").unwrap();
+    let mut pool = sample_pool();
+    pool.updated = "2026-09-30T00:00:00+00:00".into();
+    pool.account_ids = vec!["acct1".into(), "acct2".into()];
+    pool.sync_status = ["acct1", "acct2"]
+        .into_iter()
+        .map(|id| PoolSyncStatus {
+            account_id: id.into(),
+            status: "synced".into(),
+            message: "已同步".into(),
+        })
+        .collect();
+    backend.db.pools.push(pool.clone());
+    backend.persist().unwrap();
+    let before = backend.database_snapshot();
+    mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/client/v4/accounts/acct2/storage/kv/namespaces/ns2/values/m%3Aconfig",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                json!({"schema":SCHEMA,"accountId":"acct2","script":"edge-two",
+                "namespace":"ns2","sourceHash":bundled_source_hash()})
+                .to_string(),
+            ),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/client/v4/accounts/acct2/workers/scripts/edge-two/settings",
+        ))
+        .respond_with(ok(json!({"bindings":[
+            {"type":"kv_namespace","name":"LINKS","namespace_id":"ns2"},
+            {"type":"secret_text","name":"SELFTEST_KEY"}
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/client/v4/accounts/acct2/workers/scripts/edge-two/content/v2",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_str!("../../edge/worker.mjs").as_bytes().to_vec(),
+            "application/javascript",
+        ))
+        .mount(&server)
+        .await;
+    // The first account already holds exactly this copy; the second lost it.
+    mount_pool_copy(&server, same_pool_copy(&backend)).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/client/v4/accounts/acct2/storage/kv/namespaces/ns2/values/p%3Apool1",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(POOL_COPY_PATH))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(
+            "/client/v4/accounts/acct2/storage/kv/namespaces/ns2/values/p%3Apool1",
+        ))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let shown = backend.state()["pools"][0].clone();
+    let plan = backend
+        .prepare_change(&json!({"kind":"save_pool","pool":shown}))
+        .unwrap();
+    let error = backend
+        .dispatch("apply_plan", &json!({"planId":plan["id"]}))
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("账户「账号 2」："), "{error}");
+    assert!(error.contains("HTTP 403"), "{error}");
+    assert!(error.contains("云端没有任何改动"), "{error}");
+    assert_eq!(backend.database_snapshot(), before);
+    for db in [&backend.db, &saved(&backend)] {
+        assert!(db.pending_pool_changes.is_empty());
+        assert!(db.pending_operations.is_empty());
+        assert_eq!(db.pools[0].updated, pool.updated);
+    }
+}
+
 // ---- C4: the ownership check's reads are reused ----------------------------
 
 #[tokio::test]
@@ -2086,6 +2193,36 @@ async fn config_wait_reads_once_more_right_at_its_end() {
     );
 }
 
+/// A read sent shortly before the end of the wait whose empty answer only
+/// arrives after it is followed by one more read, sent after the end.
+#[tokio::test]
+async fn config_wait_reads_again_when_the_last_answer_came_back_late() {
+    let (server, backend, _guard) = fixture().await;
+    let times = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+    let seen = times.clone();
+    // Each answer takes most of the wait: the second read is sent before the
+    // end and answered after it.
+    let slow = CONFIG_SYNC_WAIT * 2 / 3;
+    Mock::given(method("GET"))
+        .and(path(CONFIG_PATH))
+        .respond_with(move |_: &Request| {
+            seen.lock().unwrap().push(Instant::now());
+            ResponseTemplate::new(404).set_delay(slow)
+        })
+        .mount(&server)
+        .await;
+    let started = Instant::now();
+    let value = backend
+        .read_domain_config_settled("test-token-value", "acct1", "ns1", "example.com")
+        .await
+        .unwrap();
+    assert!(value.is_none());
+    let times = times.lock().unwrap().clone();
+    let last = times.last().unwrap().duration_since(started);
+    assert!(last >= CONFIG_SYNC_WAIT, "last read sent after {last:?}");
+    assert!(times.len() >= 3, "{}", times.len());
+}
+
 // ---- R1b: recovery never drops a listed domain it merely cannot read yet --
 
 /// This computer lists the domain, its route is still there and no removal is
@@ -2220,4 +2357,119 @@ async fn cleanup_retry_keeps_the_namespace_when_a_pool_copy_is_not_this_computer
             .unwrap()
             .contains(&"delete:selftest:acct1".to_string()));
     }
+}
+
+// ---- S3: recovery checks local links the key list does not show yet --------
+
+/// Recovery replaces this account's links with what the cloud holds. The key
+/// list can lag a minute behind a save, so a link this computer lists that
+/// the list does not show is read by its own key: kept when it is there,
+/// dropped when it reads empty, and a failed read stops recovery with nothing
+/// changed here.
+#[tokio::test]
+async fn recovery_reads_local_links_the_key_list_does_not_show_yet() {
+    const FRESH_PATH: &str =
+        "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/l%3Aexample.com%3Afresh";
+    for case in ["readable", "gone", "unreadable"] {
+        let (server, mut backend, _guard) = fixture().await;
+        backend.db.domains.push(domain());
+        let short = url_link("short", "https://example.org/a", "https://example.org/b");
+        let fresh = url_link("fresh", "https://example.org/c", "https://example.org/d");
+        backend.db.links.push(short.clone());
+        backend.db.links.push(fresh.clone());
+        backend.persist().unwrap();
+        let before = backend.database_snapshot();
+        let before_disk = fs::read(&backend.path).unwrap();
+        mount_recovery_without_pool(&server, false).await;
+        Mock::given(method("GET"))
+            .and(path(KEYS_PATH))
+            .and(query_param("prefix", "l:example.com:"))
+            .respond_with(ok(json!([{"name":"l:example.com:short"}])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(SHORT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(kv_link(&short)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(FRESH_PATH))
+            .respond_with(match case {
+                "readable" => ResponseTemplate::new(200).set_body_json(kv_link(&fresh)),
+                "gone" => ResponseTemplate::new(404),
+                _ => ResponseTemplate::new(500),
+            })
+            .mount(&server)
+            .await;
+        let result = backend.recover_account("acct1").await;
+        let slugs = |db: &Database| {
+            let mut slugs: Vec<String> = db.links.iter().map(|l| l.slug.clone()).collect();
+            slugs.sort();
+            slugs
+        };
+        match case {
+            "readable" => {
+                result.unwrap();
+                assert_eq!(slugs(&backend.db), ["fresh", "short"]);
+                assert_eq!(slugs(&saved(&backend)), ["fresh", "short"]);
+                let kept = backend.db.links.iter().find(|l| l.slug == "fresh").unwrap();
+                assert_eq!(kept.cn_url, "https://example.org/c");
+                assert_eq!(kept.domain_id, backend.db.domains[0].id);
+            }
+            "gone" => {
+                result.unwrap();
+                assert_eq!(slugs(&backend.db), ["short"]);
+            }
+            _ => {
+                let error = result.unwrap_err();
+                assert!(
+                    error.starts_with("核对短链接 example.com/go/fresh 时没能读到云端："),
+                    "{error}"
+                );
+                assert!(
+                    error.ends_with("。这次没有找回，本机没有任何改动，请稍后再点一次「从 Cloudflare 找回配置」"),
+                    "{error}"
+                );
+                assert_eq!(backend.database_snapshot(), before);
+                assert_eq!(fs::read(&backend.path).unwrap(), before_disk);
+            }
+        }
+        let requests = requests(&server).await;
+        assert!(count(&requests, "GET", FRESH_PATH) >= 1, "{case}");
+        assert!(writes(&requests).is_empty(), "{case}");
+    }
+}
+
+/// More such links than recovery reads one by one: it stops before reading
+/// them and changes nothing here.
+#[tokio::test]
+async fn recovery_with_too_many_unlisted_local_links_stops_and_changes_nothing() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    for slug in ["a1", "a2", "a3", "a4"] {
+        backend.db.links.push(url_link(
+            slug,
+            "https://example.org/a",
+            "https://example.org/b",
+        ));
+    }
+    backend.persist().unwrap();
+    let before = backend.database_snapshot();
+    let before_disk = fs::read(&backend.path).unwrap();
+    mount_recovery_without_pool(&server, false).await;
+    let error = backend.recover_account("acct1").await.unwrap_err();
+    assert_eq!(error, recovery_too_many_unlisted(4));
+    assert_eq!(
+        error,
+        format!("本机这个账户有 4 条短链接在云端的短链接清单里暂时看不到，超过了一次能逐条核对的数量（{RECOVERY_UNLISTED_LIMIT} 条）。为了不让本机的短链接悄悄变少，这次没有找回，本机没有任何改动。请过几分钟再点一次「从 Cloudflare 找回配置」；一直这样请联系维护的人")
+    );
+    assert_eq!(backend.database_snapshot(), before);
+    assert_eq!(fs::read(&backend.path).unwrap(), before_disk);
+    let requests = requests(&server).await;
+    assert!(!requests
+        .iter()
+        .any(|r| r.url.path().contains("/values/l%3Aexample.com%3Aa")));
+    assert!(writes(&requests).is_empty());
 }

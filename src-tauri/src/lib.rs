@@ -1111,6 +1111,29 @@ fn recovery_config_unreadable(host: &str) -> String {
 /// Adding a domain: the prefix config write got no clear answer and reading
 /// it back right away found nothing yet.
 const ADD_CONFIG_UNCONFIRMED: &str = "这一步没有收到明确的答复，暂时还没法确认这个域名的配置有没有存到云端。请过一两分钟再点一次「添加域名」，会接着把它设好";
+/// How many links this computer lists but the cloud key lists do not show
+/// recovery reads one by one before it gives up for now.
+const RECOVERY_UNLISTED_LIMIT: usize = if cfg!(test) { 3 } else { 500 };
+/// Recovery stopped: more such links than `RECOVERY_UNLISTED_LIMIT`.
+fn recovery_too_many_unlisted(count: usize) -> String {
+    format!(
+        "本机这个账户有 {count} 条短链接在云端的短链接清单里暂时看不到，超过了一次能逐条核对的数量（{RECOVERY_UNLISTED_LIMIT} 条）。为了不让本机的短链接悄悄变少，这次没有找回，本机没有任何改动。请过几分钟再点一次「从 Cloudflare 找回配置」；一直这样请联系维护的人"
+    )
+}
+/// Recovery stopped: reading a link the key list did not show failed.
+fn recovery_link_read_failed(domain: &Domain, slug: &str, error: &str) -> String {
+    format!(
+        "核对短链接 {}/{}/{slug} 时没能读到云端：{error}。这次没有找回，本机没有任何改动，请稍后再点一次「从 Cloudflare 找回配置」",
+        domain.host, domain.prefix
+    )
+}
+/// Adding a domain stopped before any journal or write: listing the links an
+/// earlier setup of this host may have left failed.
+fn add_leftover_list_failed(error: &str) -> String {
+    format!(
+        "没能确认云端是否还留着这个主机名以前的短链接：{error}。本次没有做任何改动，请稍后再点一次「添加域名」"
+    )
+}
 /// A removal stopped before any journal or write: the key list showed this
 /// link but reading its value came back empty.
 fn removal_link_unreadable(domain: &Domain, slug: &str) -> String {
@@ -4406,9 +4429,10 @@ impl Backend {
     /// Reads the prefix config `c:<host>` of a domain this computer lists.
     /// An empty answer is read again every `CONFIG_SYNC_RETRY` until
     /// `CONFIG_SYNC_WAIT` has passed (a domain added a moment ago); a value
-    /// or a failed read returns at once. The last pause is shortened so that
-    /// one more read happens right at the end of the wait, not up to one
-    /// pause before it.
+    /// or a failed read returns at once. The last pause is shortened, and
+    /// the wait ends only with a read sent at or after its end: a read sent
+    /// just before the end whose empty answer arrives after it is followed
+    /// by one more.
     async fn read_domain_config_settled(
         &self,
         token: &str,
@@ -4419,14 +4443,15 @@ impl Backend {
         let key = format!("c:{host}");
         let deadline = Instant::now() + CONFIG_SYNC_WAIT;
         loop {
+            let sent = Instant::now();
             let value = self
                 .cloud
                 .read_value(token, account_id, namespace, &key)
                 .await?;
-            let left = deadline.saturating_duration_since(Instant::now());
-            if value.is_some() || left.is_zero() {
+            if value.is_some() || sent >= deadline {
                 return Ok(value);
             }
+            let left = deadline.saturating_duration_since(Instant::now());
             tokio::time::sleep(left.min(CONFIG_SYNC_RETRY)).await;
         }
     }
@@ -4867,6 +4892,19 @@ impl Backend {
                     {
                         return Err(stray_route_message(host, stray));
                     }
+                    // A plain add on an account that already has its KV:
+                    // links of an earlier setup of this host may still be
+                    // there (a removal that could not read them, or a cloud
+                    // that showed them late). Under any directory they serve
+                    // again once the config is written, so count them like
+                    // the branches above. A failed list stops before any
+                    // journal or write.
+                    let links = self
+                        .cloud
+                        .list_keys(&token, account_id, &r.namespace, &format!("l:{host}:"))
+                        .await
+                        .map_err(|error| add_leftover_list_failed(&error.message))?;
+                    revived_links = links.len();
                 }
             }
         }
@@ -5901,7 +5939,9 @@ impl Backend {
                 })
                 .ok_or("平台地址同步状态丢失")?;
             match result {
-                Ok(()) => wrote_any = true,
+                // An account whose copy was already this one was not written:
+                // a later refusal can still be undone as a first write.
+                Ok(()) => wrote_any |= !target.already_desired,
                 Err(e) if !e.uncertain && !wrote_any && rollback.is_some() => {
                     // The very first write was refused: the cloud is unchanged,
                     // so this operation's records are dropped again.
@@ -5950,6 +5990,7 @@ impl Backend {
                         self.journal_note(&journal, "平台地址已写入，但监测清单未同步")?;
                         return Err(format!("账户「{}」：{}", target.label, e.message));
                     }
+                    wrote_any = true;
                 }
             }
             status.status = "synced".into();
@@ -7848,28 +7889,75 @@ impl Backend {
             }
         }
         let mut recovered_links = Vec::new();
+        // Links this computer lists for the account that the cloud key lists
+        // did not show, read one by one below.
+        let mut unlisted_total = 0_usize;
         for domain in &recovered_domains {
+            let key_prefix = format!("l:{}:", domain.host);
             let keys = self
                 .cloud
-                .list_keys(
-                    &token,
-                    account_id,
-                    &resources.namespace,
-                    &format!("l:{}:", domain.host),
-                )
+                .list_keys(&token, account_id, &resources.namespace, &key_prefix)
                 .await
                 .map_err(problem)?;
-            for key in keys {
-                let slug = key
-                    .strip_prefix(&format!("l:{}:", domain.host))
-                    .ok_or("链接键格式无效")?;
+            let mut found = Vec::new();
+            for key in &keys {
+                let slug = key.strip_prefix(&key_prefix).ok_or("链接键格式无效")?;
                 validate_slug(slug)?;
                 let raw = self
                     .cloud
-                    .read_value(&token, account_id, &resources.namespace, &key)
+                    .read_value(&token, account_id, &resources.namespace, key)
                     .await
                     .map_err(problem)?
                     .ok_or("链接记录缺失")?;
+                found.push((slug.to_owned(), raw));
+            }
+            // The key list can lag a minute behind a save: a link this
+            // computer lists that it does not show is read by its own key.
+            // A value means the link is there and is kept; an empty answer
+            // means it is gone; a failed read stops recovery, since replacing
+            // the list below would otherwise drop the link here.
+            let local_domains: HashSet<&str> = self
+                .db
+                .domains
+                .iter()
+                .filter(|d| d.account_id == account_id && d.host == domain.host)
+                .map(|d| d.id.as_str())
+                .collect();
+            let mut unlisted: Vec<&str> = self
+                .db
+                .links
+                .iter()
+                .filter(|l| local_domains.contains(l.domain_id.as_str()))
+                .map(|l| l.slug.as_str())
+                .filter(|slug| !keys.contains(&format!("{key_prefix}{slug}")))
+                .collect();
+            unlisted.sort_unstable();
+            unlisted.dedup();
+            unlisted_total += unlisted.len();
+            if unlisted_total > RECOVERY_UNLISTED_LIMIT {
+                return Err(recovery_too_many_unlisted(unlisted_total));
+            }
+            for slug in unlisted {
+                validate_slug(slug)?;
+                match self
+                    .cloud
+                    .read_value(
+                        &token,
+                        account_id,
+                        &resources.namespace,
+                        &format!("{key_prefix}{slug}"),
+                    )
+                    .await
+                {
+                    Ok(Some(raw)) => found.push((slug.to_owned(), raw)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(recovery_link_read_failed(domain, slug, &error.message))
+                    }
+                }
+            }
+            for (slug, raw) in found {
+                let slug = slug.as_str();
                 let data: Value =
                     serde_json::from_str(&raw).map_err(|_| "链接记录格式无效".to_string())?;
                 if let Some(pool_id) = data["poolId"].as_str() {
@@ -9373,6 +9461,17 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/client/v4/zones/zone1/workers/routes"))
             .respond_with(ok(routes))
+            .mount(server)
+            .await;
+        // No links of an earlier setup of the host (a plain add lists them
+        // once). Lowest priority: a test that mounts leftovers wins.
+        Mock::given(method("GET"))
+            .and(path(
+                "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/keys",
+            ))
+            .and(query_param("prefix", "l:example.com:"))
+            .respond_with(ok(json!([])))
+            .with_priority(200)
             .mount(server)
             .await;
     }

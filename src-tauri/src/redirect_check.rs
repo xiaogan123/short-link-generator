@@ -65,11 +65,23 @@ fn result(
     message: &'static str,
     mode: local_check::DnsMode,
 ) -> Value {
-    report(status, reason, message, mode, None, &[], None)
+    report(
+        status,
+        reason,
+        message,
+        mode,
+        None,
+        &[],
+        None,
+        (status, reason),
+    )
 }
 
 /// The whole result of one link. Targets carry only their host: the path and
 /// query of a configured or returned address never leave the backend.
+/// `redirect` is the short-link step's own status and reason, without the
+/// targets (`redirectReason` is null when that step passed).
+#[allow(clippy::too_many_arguments)]
 fn report(
     status: ResultStatus,
     reason: &str,
@@ -78,12 +90,16 @@ fn report(
     part: Option<&str>,
     targets: &[targets::Checked],
     pool: Option<&(String, String)>,
+    redirect: (ResultStatus, &str),
 ) -> Value {
+    let (redirect_status, redirect_reason) = redirect;
     json!({
         "status": status.as_str(),
         "message": message,
         "checkedAt": now(),
         "reason": reason,
+        "redirectStatus": redirect_status.as_str(),
+        "redirectReason": (redirect_status != ResultStatus::Passed).then_some(redirect_reason),
         "dnsMode": mode.as_str(),
         "part": part,
         "targets": targets.iter().map(targets::Checked::to_json).collect::<Vec<_>>(),
@@ -102,6 +118,7 @@ fn compose(
     pool: Option<&(String, String)>,
 ) -> Value {
     let ((status, reason, message), mode) = first;
+    let redirect = (status, reason);
     let failed: Vec<_> = checked
         .iter()
         .filter(|item| item.status == ResultStatus::Failed)
@@ -143,7 +160,9 @@ fn compose(
             "短链接跳转与本地配置一致，目标地址没有发现打不开的情况".to_string(),
         )
     };
-    report(status, reason, &message, mode, part, checked, pool)
+    report(
+        status, reason, &message, mode, part, checked, pool, redirect,
+    )
 }
 
 #[cfg(test)]
@@ -187,8 +206,18 @@ fn snapshot(backend: &Backend, domain_id: &str, slug: &str) -> Result<RedirectSn
             let mainland = canonical_target(&link.cn_url)?;
             let official = canonical_target(&link.default_url)?;
             let targets = vec![
-                targets::Target::new(targets::Role::Mainland, "中国大陆打开的网址", &mainland),
-                targets::Target::new(targets::Role::Official, "其他地区打开的网址", &official),
+                targets::Target::new(
+                    "manual-cn",
+                    targets::Role::Mainland,
+                    "中国大陆打开的网址",
+                    &mainland,
+                ),
+                targets::Target::new(
+                    "manual-default",
+                    targets::Role::Official,
+                    "其他地区打开的网址",
+                    &official,
+                ),
             ];
             (vec![mainland, official], targets, None)
         }
@@ -199,14 +228,19 @@ fn snapshot(backend: &Backend, domain_id: &str, slug: &str) -> Result<RedirectSn
             let pool = exactly_one(backend.db.pools.iter().filter(|p| &p.id == pool_id))
                 .ok_or("找不到唯一的平台地址，无法检查跳转")?;
             let mut urls = vec![pools::compose(&pool.official, code)?];
+            // Target IDs, parallel to `urls`: candidate IDs are unique within
+            // a 平台地址, so two addresses on one host stay apart.
+            let mut ids = vec!["official".to_string()];
             for candidate in pool.candidates.iter().filter(|c| c.enabled) {
                 urls.push(pools::compose(&model::Template::from(candidate), code)?);
+                ids.push(format!("candidate:{}", candidate.id));
             }
             if urls.len() == 1 {
                 return Err("平台地址没有已启用的大陆备用地址，无法检查跳转".into());
             }
             let numbered = urls.len() > 2;
             let mut targets = vec![targets::Target::new(
+                &ids[0],
                 targets::Role::Official,
                 "官网链接",
                 &urls[0],
@@ -219,7 +253,8 @@ fn snapshot(backend: &Backend, domain_id: &str, slug: &str) -> Result<RedirectSn
                 };
                 // Only the first enabled one is where mainland visitors go
                 // now (see `targets` on `primary`).
-                let target = targets::Target::new(targets::Role::Mainland, &label, url);
+                let target =
+                    targets::Target::new(&ids[index], targets::Role::Mainland, &label, url);
                 targets.push(if index == 1 { target } else { target.backup() });
             }
             (urls, targets, Some((pool.id.clone(), pool.name.clone())))
@@ -741,7 +776,8 @@ mod tests {
         assert_eq!(value["reason"], "location_mismatch");
         assert!(!value.to_string().contains("secret"));
         // The five original fields plus where the problem is, the target
-        // results (hosts only) and the 平台地址 they belong to.
+        // results (hosts only), the 平台地址 they belong to and the
+        // short-link step's own result.
         let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(
@@ -754,11 +790,15 @@ mod tests {
                 "poolId",
                 "poolName",
                 "reason",
+                "redirectReason",
+                "redirectStatus",
                 "status",
                 "targets"
             ]
         );
         assert_eq!(value["targets"], json!([]));
+        assert_eq!(value["redirectStatus"], "failed");
+        assert_eq!(value["redirectReason"], "location_mismatch");
         assert_eq!(
             classify(StatusCode::METHOD_NOT_ALLOWED, None, &expected).1,
             "method_unsupported"
@@ -896,6 +936,10 @@ mod tests {
             .unwrap();
         assert_eq!(busy["status"], "unknown");
         assert_eq!(busy["reason"], "busy");
+        // The short-link step did not run either.
+        assert_eq!(busy["redirectStatus"], "unknown");
+        assert_eq!(busy["redirectReason"], "busy");
+        assert_eq!(busy["targets"], json!([]));
         drop(permit);
         let lock = state.0.lock().await;
         let busy = check_link_redirect(&state, "domain1", "Ab_1", false)
@@ -1027,7 +1071,7 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(
             targets[0],
-            json!({"role":"official","primary":true,"label":"官网链接","host":"www.example.org","status":"passed",
+            json!({"id":"official","role":"official","primary":true,"label":"官网链接","host":"www.example.org","status":"passed",
                 "reason":"http_success","message":"官网链接 www.example.org 能正常打开。","dnsMode":"system"})
         );
         assert_eq!(targets[1]["role"], "mainland");
@@ -1108,6 +1152,8 @@ mod tests {
         assert_eq!(value["status"], "failed");
         assert_eq!(value["part"], "redirect");
         assert_eq!(value["reason"], "location_mismatch");
+        assert_eq!(value["redirectStatus"], "failed");
+        assert_eq!(value["redirectReason"], "location_mismatch");
         assert_eq!(value["targets"], json!([]));
         assert_eq!(net.calls(), [("example.com".to_string(), DnsMode::System)]);
     }
@@ -1264,6 +1310,7 @@ mod tests {
     #[test]
     fn backup_wording_for_each_confirmed_failure_and_primary_first_in_the_summary() {
         let backup = targets::Target::new(
+            "candidate:c1",
             targets::Role::Mainland,
             "大陆访问地址 2",
             "https://spare.example/join?code=Code1",
@@ -1394,6 +1441,8 @@ mod tests {
         assert_eq!(value["targets"][1]["label"], "其他地区打开的网址");
         assert_eq!(value["targets"][0]["primary"], true);
         assert_eq!(value["targets"][1]["primary"], true);
+        assert_eq!(value["targets"][0]["id"], "manual-cn");
+        assert_eq!(value["targets"][1]["id"], "manual-default");
         assert!(value["message"]
             .as_str()
             .unwrap()
@@ -1405,7 +1454,11 @@ mod tests {
     }
 
     fn target(role: targets::Role) -> targets::Target {
-        targets::Target::new(role, "地址", "https://mirror.example/join?code=Code1")
+        let id = match role {
+            targets::Role::Official => "official",
+            targets::Role::Mainland => "candidate:c0",
+        };
+        targets::Target::new(id, role, "地址", "https://mirror.example/join?code=Code1")
     }
 
     #[test]
@@ -1545,6 +1598,148 @@ mod tests {
         .await;
         assert_eq!(found[0].status, ResultStatus::Unknown);
         assert_eq!(found[0].reason, "request_timeout");
+    }
+
+    /// Every checked address comes back with its own stable `id` and status,
+    /// also two addresses on one host: the front end tracks failures per
+    /// address. Both broken: the summary still speaks of the one in use.
+    /// The short-link step's own result is reported apart from the targets.
+    #[tokio::test]
+    async fn each_target_has_its_own_id_and_status_even_on_one_host() {
+        let (_cloud, mut backend, _guard) = fixture().await;
+        pool_link_backend(&mut backend, &["mirror.example", "mirror.example"]);
+        backend.db.pools[0].candidates[0].prefix = "https://mirror.example/start?code=".into();
+        backend.db.pools[0].candidates[1].prefix = "https://mirror.example/other?code=".into();
+        let state = AppState(Mutex::new(backend));
+        let web = MockServer::start().await;
+        head(
+            &web,
+            "/example.com/go/Ab_1",
+            ResponseTemplate::new(302)
+                .insert_header("location", "https://www.example.org/join?code=Code1"),
+        )
+        .await;
+        head(&web, "/www.example.org/join", ResponseTemplate::new(200)).await;
+        for at in ["/mirror.example/start", "/mirror.example/other"] {
+            head(&web, at, ResponseTemplate::new(404)).await;
+            get(&web, at, ResponseTemplate::new(404)).await;
+        }
+        let net = FakeNet::new(&web.uri());
+        let value = run(&state, &net, &targets::Cache::new(Duration::from_secs(600))).await;
+        assert_eq!(value["status"], "failed", "{value}");
+        assert_eq!(value["redirectStatus"], "passed");
+        assert_eq!(value["redirectReason"], Value::Null);
+        let targets = value["targets"].as_array().unwrap();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| (
+                    t["id"].as_str().unwrap(),
+                    t["host"].as_str().unwrap(),
+                    t["status"].as_str().unwrap(),
+                    t["primary"].as_bool().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("official", "www.example.org", "passed", true),
+                ("candidate:c0", "mirror.example", "failed", true),
+                ("candidate:c1", "mirror.example", "failed", false),
+            ]
+        );
+        let message = value["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(
+                "大陆访问地址 1 mirror.example 打开后显示页面不存在，大陆访客点这条短链会"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("另有 1 个目标地址也打不开。"),
+            "{message}"
+        );
+    }
+
+    /// Passed, failed and unknown side by side, each on its own target; an
+    /// official address that could not be confirmed is passed with
+    /// `official_unconfirmed`. A short-link step that could not be judged is
+    /// `redirectStatus: unknown` with its own reason while the targets are
+    /// still checked.
+    #[tokio::test]
+    async fn targets_keep_their_own_status_and_the_redirect_step_is_reported_apart() {
+        let (_cloud, mut backend, _guard) = fixture().await;
+        pool_link_backend(&mut backend, &["mirror.example", "spare.example"]);
+        let state = AppState(Mutex::new(backend));
+        let web = MockServer::start().await;
+        head(&web, "/example.com/go/Ab_1", ResponseTemplate::new(500)).await;
+        head(&web, "/www.example.org/join", ResponseTemplate::new(403)).await;
+        head(&web, "/mirror.example/join", ResponseTemplate::new(200)).await;
+        let net = FakeNet::new(&web.uri());
+        net.fail(
+            "spare.example",
+            DnsMode::Mainland,
+            CheckIssue::PublicDnsTimeout,
+        );
+        net.fail("spare.example", DnsMode::System, CheckIssue::DnsFailed);
+        let value = run(&state, &net, &targets::Cache::new(Duration::from_secs(600))).await;
+        assert_eq!(value["status"], "unknown", "{value}");
+        assert_eq!(value["part"], "redirect");
+        assert_eq!(value["redirectStatus"], "unknown");
+        assert_eq!(value["redirectReason"], "server_unavailable");
+        let targets = value["targets"].as_array().unwrap();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| (
+                    t["id"].as_str().unwrap(),
+                    t["status"].as_str().unwrap(),
+                    t["reason"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>()[..2],
+            [
+                ("official", "passed", "official_unconfirmed"),
+                ("candidate:c0", "passed", "http_success"),
+            ]
+        );
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[2]["id"], "candidate:c1");
+        assert_eq!(targets[2]["status"], "unknown");
+    }
+
+    /// A `fresh` check cut off by the overall budget is unknown and, like a
+    /// failure, drops the older success: the next ordinary check asks again
+    /// instead of reporting the address as fine.
+    #[tokio::test]
+    async fn a_fresh_check_cut_off_by_the_budget_drops_the_cached_success() {
+        let web = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/mirror.example/join"))
+            .respond_with(ResponseTemplate::new(200))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&web)
+            .await;
+        head(
+            &web,
+            "/mirror.example/join",
+            ResponseTemplate::new(200).set_delay(Duration::from_millis(500)),
+        )
+        .await;
+        let net = FakeNet::new(&web.uri());
+        let cache = targets::Cache::new(Duration::from_secs(600));
+        let only = [target(targets::Role::Mainland)];
+        let check = |fresh, budget| targets::check_all(&net, &cache, &only, None, budget, fresh);
+        assert_eq!(
+            check(false, Duration::from_secs(5)).await[0].status,
+            ResultStatus::Passed
+        );
+        assert_eq!(cache.len(), 1);
+        let found = check(true, Duration::from_millis(50)).await;
+        assert_eq!(found[0].status, ResultStatus::Unknown);
+        assert_eq!(cache.len(), 0);
+        // The ordinary check that follows asks the address again.
+        let found = check(false, Duration::from_millis(50)).await;
+        assert_eq!(found[0].status, ResultStatus::Unknown);
+        assert_eq!(requests_to(&web, "/mirror.example/join").await, 3);
     }
 
     #[test]

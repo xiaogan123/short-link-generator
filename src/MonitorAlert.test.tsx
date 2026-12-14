@@ -28,7 +28,7 @@ const alert=(slug:string,patch:Partial<MonitorRecord>):MonitorAlert=>{
 const unresolvable=(slug:string,pool='pool1',host='mirror.example')=>alert(slug,{part:'target',poolId:pool,poolName:pool==='pool1'?'示例平台':'另一个平台',reason:'dns_unresolvable',
   issues:[{role:'mainland',label:'大陆访问地址',host,reason:'dns_unresolvable'}]});
 
-it('merges links that fail for the same platform, host and problem into one counted row',()=>{
+it('merges links that fail at the same platform address into one counted row; mixed problems read 打不开',()=>{
   const {rows,hidden}=groupAlerts([
     unresolvable('a'),unresolvable('b'),unresolvable('c'),
     unresolvable('d','pool2'),
@@ -37,13 +37,15 @@ it('merges links that fail for the same platform, host and problem into one coun
     alert('g',{part:'redirect',reason:'location_mismatch',message:'首跳地址与本地配置不一致'}),
   ]);
   expect(hidden).toBe(0);
+  // f fails at the same address as a–c with another problem: one place, so one row.
   expect(rows.map(row=>[row.text,row.links])).toEqual([
-    ['示例平台 的大陆访问地址 mirror.example 域名已经解析不出来',3],
+    ['示例平台 的大陆访问地址 mirror.example 打不开',4],
     ['另一个平台 的大陆访问地址 mirror.example 域名已经解析不出来',1],
     ['示例平台 的大陆访问地址 backup.example 域名已经解析不出来',1],
-    ['示例平台 的大陆访问地址 mirror.example 打开后显示页面不存在',1],
     ['go.example.com/r/g：首跳地址与本地配置不一致',1],
   ]);
+  // Without f, the row names the one problem the three links share.
+  expect(groupAlerts([unresolvable('a'),unresolvable('b'),unresolvable('c')]).rows.map(row=>[row.text,row.links])).toEqual([['示例平台 的大陆访问地址 mirror.example 域名已经解析不出来',3]]);
   expect(rows.at(-1)?.part).toBe('redirect');
 });
 

@@ -4,8 +4,9 @@
 import {act,cleanup,fireEvent,render,renderHook,screen,within} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import App from './App';
-import {useMonitorAlertPopup} from './MonitorAlert';
-import {CONFIRM_RETRY_MS,MONITOR_INTERVAL_MS,UNKNOWN_RETRY_MS,useRedirectMonitor} from './useRedirectMonitor';
+import {groupAlerts,useMonitorAlertPopup} from './MonitorAlert';
+import rustReports from './__fixtures__/monitor-rust-reports.json';
+import {CONFIRM_RETRY_MS,MONITOR_INTERVAL_MS,UNKNOWN_RETRY_MS,useRedirectMonitor,type MonitorAlert} from './useRedirectMonitor';
 import type {RedirectCheck,RedirectTargetCheck,State} from './types';
 
 const m=vi.hoisted(()=>({mode:'fail' as 'fail'|'pass'|'unknown'|'backup',calls:[] as {slug:string;fresh:boolean}[]}));
@@ -168,63 +169,85 @@ it('B5: rechecks and the manual run ask for fresh results; the scheduled round d
 });
 
 // ---- The monitor hook with the real alert window hook (same mocked bridge: not the preview) ----
+// Reports are shaped like the backend's: every target of the link is listed with its own
+// verdict, a stable `id` and `primary`, and `redirectStatus` is set; the summary fields follow
+// the backend's rule (a failed redirect decides alone, then any failed target, then unknown).
 
 const HOOK_DELAY=1_000;
-const link={domainId:'d',slug:'a',cnUrl:'https://example.com/a',defaultUrl:'https://example.org/b',updated:'u'};
-const data:State={accounts:[],domains:[{id:'d',accountId:'a',zoneId:'z',host:'go.example.com',prefix:'r',routeId:'route'}],links:[link],pools:[],pendingOperations:[],pendingActions:[]};
-/** Each step: 'passed', 'unknown', 'throw', 'redirect', or a target failure reason (its host is `<reason>.example.com`). */
-function startHook(queue:string[],blocked=false) {
+const pool={id:'pool1',name:'示例平台',official:{prefix:'https://www.example.org/join?code=',suffix:''},candidates:[
+  {id:'c1',prefix:'https://mirror.example/join?code=',suffix:'',enabled:true},{id:'c2',prefix:'https://backup.example/join?code=',suffix:'',enabled:true}],updated:'u',accountIds:['a']};
+const link={domainId:'d',slug:'a',cnUrl:'',defaultUrl:'',updated:'u',poolId:'pool1',code:'Code1'};
+const other={...link,slug:'b'};
+const data:State={accounts:[],domains:[{id:'d',accountId:'a',zoneId:'z',host:'go.example.com',prefix:'r',routeId:'route'}],links:[link],pools:[pool],pendingOperations:[],pendingActions:[]};
+const outcome={ok:['passed','http_success'],miss:['failed','http_missing'],'5xx':['failed','http_server_error'],dns:['failed','dns_unresolvable'],timeout:['unknown','request_timeout']} as const;
+type Outcome=keyof typeof outcome;
+/** `primary/backup` outcomes (`dns` alone = backup ok), or 'redirect' (the redirect fails, targets not opened). */
+function linkReport(step:string,legacy=false):RedirectCheck {
+  const checkedAt=new Date().toISOString();
+  if(step==='redirect')return {status:'failed',part:'redirect',reason:'location_mismatch',message:'短链接跳到了别的地址',dnsMode:'system',checkedAt,targets:[],poolId:'pool1',poolName:'示例平台',
+    ...(legacy?{}:{redirectStatus:'failed',redirectReason:'location_mismatch'})};
+  const [p,b='ok']=step.split('/') as [Outcome,Outcome?];
+  const target=(id:string,role:'official'|'mainland',host:string,primary:boolean,label:string,which:Outcome):RedirectTargetCheck=>({
+    ...(legacy?{}:{id}),role,host,primary,label,status:outcome[which][0],reason:outcome[which][1],message:`${label} ${host} ${outcome[which][1]}`,dnsMode:role==='mainland'?'mainland':'system'});
+  const targets=[target('official','official','www.example.org',true,'官网链接','ok'),target('candidate:c1','mainland','mirror.example',true,'大陆访问地址 1',p),target('candidate:c2','mainland','backup.example',false,'大陆访问地址 2',b??'ok')];
+  const top=targets.find(t=>t.status==='failed'&&t.primary)??targets.find(t=>t.status==='failed')??targets.find(t=>t.status==='unknown');
+  return {status:top?.status??'passed',part:top?'target':null,reason:top?.reason??'location_match',message:top?.message??'没有发现问题',dnsMode:'system',checkedAt,targets,poolId:'pool1',poolName:'示例平台',
+    ...(legacy?{}:{redirectStatus:'passed',redirectReason:'location_match'})};
+}
+type Step=string|RedirectCheck|(()=>Promise<RedirectCheck>);
+/** Each step: a `linkReport` step, 'throw', 'busy', a ready report, or a function; later calls pass. */
+function startHook(steps:Step[],{blocked=false,state=data,legacy=false}:{blocked?:boolean;state?:State;legacy?:boolean}={}) {
   localStorage.setItem('redirect-monitor-enabled','true');
   const check=vi.fn(async(_domainId:string,_slug:string,_fresh?:boolean):Promise<RedirectCheck>=>{
-    const step=queue.shift()||'passed';
+    const step=steps.shift()??'ok';
+    if(typeof step==='function')return step();
     await new Promise(resolve=>setTimeout(resolve,HOOK_DELAY));
     if(step==='throw')throw new Error('调用失败');
-    const status=step==='passed'||step==='unknown'?step:'failed';
-    const part=step==='redirect'?'redirect':status==='failed'?'target':null;
-    const targets:RedirectTargetCheck[]=part==='target'?[{role:'mainland',host:`${step}.example.com`,reason:step,label:'大陆访问地址',status:'failed',message:step,dnsMode:'mainland'}]:[];
-    return {status,part,message:step,dnsMode:'system',reason:step,checkedAt:new Date().toISOString(),targets};
+    if(step==='busy')return {status:'unknown',reason:'busy',message:'忙',dnsMode:'system',checkedAt:new Date().toISOString()};
+    return typeof step==='string'?linkReport(step,legacy):{...step,checkedAt:new Date().toISOString()};
   });
   const hook=renderHook(p=>{
-    const monitor=useRedirectMonitor({ready:true,paused:false,state:data,check});
+    const monitor=useRedirectMonitor({ready:true,paused:false,state:p.state,check});
     const popup=useMonitorAlertPopup({alerts:monitor.alerts,unresolved:monitor.unresolved,blocked:p.blocked});
     return {monitor,popup};
-  },{initialProps:{blocked}});
+  },{initialProps:{blocked,state}});
   return {...hook,check};
 }
-const phase=(result:{current:{monitor:ReturnType<typeof useRedirectMonitor>}})=>result.current.monitor.getRecord(link)?.phase;
+const phase=(result:{current:{monitor:ReturnType<typeof useRedirectMonitor>}},item=link)=>result.current.monitor.getRecord(item)?.phase;
+const shownHosts=(result:{current:{popup:{shown:MonitorAlert[]|null}}})=>result.current.popup.shown?.flatMap(alert=>alert.faults.map(fault=>fault.issue?.host??fault.part))??null;
 
-it('A1: a different problem on the recheck is a first sighting, not a confirmation',async()=>{
-  const {result,check}=startHook(['redirect','dns_unresolvable','unknown','http_missing','http_missing']);
+it('A1: a problem at another place on the recheck is a first sighting, not a confirmation',async()=>{
+  const {result,check}=startHook(['redirect','dns','timeout','ok/miss','ok/miss']);
   await until(1_000);
   expect(phase(result)).toBe('pending');
-  // Recheck at 61 s: the redirect is fine now, a target fails for the first time.
+  // Recheck at 61 s: the redirect is fine now, the primary mirror fails for the first time.
   await until(62_000);
   expect(check).toHaveBeenCalledTimes(2);
   expect(phase(result)).toBe('pending');
   expect(result.current.monitor.summary.alert).toBe(0);
   expect(result.current.popup.shown).toBeNull();
-  // Could not check: the queued recheck stays.
+  // Could not check the mirror: it stays waiting for its recheck.
   act(()=>result.current.monitor.runNow());
   await until(63_000);
   expect(phase(result)).toBe('pending');
-  // Yet another problem: again only a first sighting.
+  // The mirror opens now (recovered), the backup fails for the first time.
   act(()=>result.current.monitor.runNow());
   await until(64_000);
   expect(check).toHaveBeenCalledTimes(4);
   expect(phase(result)).toBe('pending');
-  expect(result.current.monitor.summary.alert).toBe(0);
+  expect(result.current.monitor.getRecord(link)?.faults?.map(fault=>fault.signature)).toEqual(['target:candidate:c2']);
   expect(result.current.popup.shown).toBeNull();
-  // Seen again a minute after its first sighting: now it is confirmed and shown.
+  // The backup seen again a minute after its first sighting: confirmed and shown.
   await until(125_000);
   expect(check).toHaveBeenCalledTimes(5);
   expect(phase(result)).toBe('alert');
-  expect(result.current.popup.shown?.[0].faults.map(fault=>fault.issue?.host)).toEqual(['http_missing.example.com']);
+  expect(shownHosts(result)).toEqual(['backup.example']);
 });
 
 it('A1: after a confirmed problem recovers, a new problem at another address needs its own recheck and opens the window again',async()=>{
-  const {result,check}=startHook(['dns_unresolvable','dns_unresolvable','http_missing','http_missing']);
+  const {result,check}=startHook(['dns','dns','ok/miss','ok/miss']);
   await until(62_000);
-  expect(result.current.popup.shown).toHaveLength(1);
+  expect(shownHosts(result)).toEqual(['mirror.example']);
   act(()=>result.current.popup.close());
   await until(62_000+MONITOR_INTERVAL_MS);
   expect(check).toHaveBeenCalledTimes(3);
@@ -234,11 +257,28 @@ it('A1: after a confirmed problem recovers, a new problem at another address nee
   await until(62_000+MONITOR_INTERVAL_MS+61_000);
   expect(check).toHaveBeenCalledTimes(4);
   expect(phase(result)).toBe('alert');
-  expect(result.current.popup.shown?.[0].faults[0].issue?.host).toBe('http_missing.example.com');
+  expect(shownHosts(result)).toEqual(['backup.example']);
+});
+
+it('A1/G1: one address answering 404 and 5xx by turns is confirmed on the second check and not rechecked every minute',async()=>{
+  const steps=Array.from({length:200},(_,index)=>index%2?'5xx':'miss');
+  const {result,check}=startHook(steps);
+  await until(62_000);
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(phase(result)).toBe('alert');
+  expect(groupAlerts(result.current.popup.shown!).rows.map(row=>row.text)).toEqual(['示例平台 的大陆访问地址 1 mirror.example 网站服务器报错']);
+  act(()=>result.current.popup.close());
+  await until(2*HOUR);
+  expect(check).toHaveBeenCalledTimes(2);
+  // The next round finds it 404 again: still the same problem, still confirmed, no second window.
+  await until(MONITOR_INTERVAL_MS+3*60_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(phase(result)).toBe('alert');
+  expect(result.current.popup.shown).toBeNull();
 });
 
 it('A1: a failure from before a 13-hour sleep is not counted as the first of two',async()=>{
-  const {result,check}=startHook(['dns_unresolvable','dns_unresolvable','dns_unresolvable','dns_unresolvable']);
+  const {result,check}=startHook(['dns','dns','dns','dns']);
   await until(1_000);
   expect(phase(result)).toBe('pending');
   vi.setSystemTime(Date.now()+13*HOUR);
@@ -254,8 +294,20 @@ it('A1: a failure from before a 13-hour sleep is not counted as the first of two
   expect(result.current.popup.shown).toHaveLength(1);
 });
 
+it('A4/G1: a recheck that could not finish, then a 13-hour sleep: the failure after waking is a first sighting',async()=>{
+  const {result,check}=startHook(['miss','timeout','miss','busy','miss']);
+  await until(62_000);
+  expect(phase(result)).toBe('pending');
+  vi.setSystemTime(Date.now()+13*HOUR);
+  act(()=>window.dispatchEvent(new Event('focus')));
+  await advance(3_000);
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(phase(result)).toBe('pending');
+  expect(result.current.popup.shown).toBeNull();
+});
+
 it('A1: a manual run seconds before the recheck neither confirms early nor pushes the recheck back',async()=>{
-  const {result,check}=startHook(['dns_unresolvable','dns_unresolvable','dns_unresolvable']);
+  const {result,check}=startHook(['dns','dns','dns']);
   await until(50_000);
   act(()=>result.current.monitor.runNow());
   await until(52_000);
@@ -269,14 +321,14 @@ it('A1: a manual run seconds before the recheck neither confirms early nor pushe
 });
 
 it('A2: a confirmed failure waiting behind another window survives a round that could not check it',async()=>{
-  const {result,rerender}=startHook(['dns_unresolvable','dns_unresolvable','unknown','dns_unresolvable'],true);
+  const {result,rerender}=startHook(['dns','dns','timeout','dns'],{blocked:true});
   await until(62_000);
   expect(result.current.monitor.alerts).toHaveLength(1);
   expect(result.current.popup.shown).toBeNull();
   await until(62_000+MONITOR_INTERVAL_MS);
   expect(result.current.monitor.alerts).toHaveLength(0);
   expect(result.current.monitor.summary.unresolved).toBe(1);
-  rerender({blocked:false});
+  rerender({blocked:false,state:data});
   expect(result.current.popup.shown).toBeNull();
   // Retried five minutes later and still broken: shown now.
   await until(62_000+MONITOR_INTERVAL_MS+UNKNOWN_RETRY_MS[0]+2_000);
@@ -285,7 +337,7 @@ it('A2: a confirmed failure waiting behind another window survives a round that 
 });
 
 it('A2: a recovered link leaves the open window, which then closes',async()=>{
-  const {result}=startHook(['dns_unresolvable','dns_unresolvable','passed']);
+  const {result}=startHook(['dns','dns','ok']);
   await until(62_000);
   expect(result.current.popup.shown).toHaveLength(1);
   await until(62_000+MONITOR_INTERVAL_MS);
@@ -294,7 +346,7 @@ it('A2: a recovered link leaves the open window, which then closes',async()=>{
 });
 
 it('A4: a regular check that could not finish is retried after 5, 15 and 60 minutes, then waits for the next round',async()=>{
-  const {result,check}=startHook(['unknown','unknown','unknown','unknown']);
+  const {result,check}=startHook(['timeout','timeout','timeout','timeout']);
   await until(1_000);
   expect(phase(result)).toBe('attention');
   let at=1_000;
@@ -311,8 +363,25 @@ it('A4: a regular check that could not finish is retried after 5, 15 and 60 minu
   expect(phase(result)).toBe('attention');
 });
 
+it('A4/G1: a backup that cannot be checked is retried even though the primary fails definitely',async()=>{
+  const {result,check}=startHook(['ok/timeout','dns/timeout','dns/timeout','ok/ok']);
+  await until(1_000);
+  expect(phase(result)).toBe('attention');
+  // The 5-minute retry finds the primary failing for the first time, the backup still unanswered.
+  await until(UNKNOWN_RETRY_MS[0]+2_000);
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(phase(result)).toBe('pending');
+  // The recheck confirms the primary; the backup's retry is still queued and runs (15 minutes on).
+  await until(UNKNOWN_RETRY_MS[0]+63_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(phase(result)).toBe('alert');
+  await until(UNKNOWN_RETRY_MS[0]+63_000+UNKNOWN_RETRY_MS[1]+2_000);
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(phase(result)).toBe('healthy');
+});
+
 it('A4: back online, a check that could not finish is retried right away and its failure confirmed a minute later',async()=>{
-  const {result,check}=startHook(['unknown','dns_unresolvable','dns_unresolvable']);
+  const {result,check}=startHook(['timeout','dns','dns']);
   await until(1_000);
   expect(phase(result)).toBe('attention');
   act(()=>window.dispatchEvent(new Event('online')));
@@ -326,7 +395,7 @@ it('A4: back online, a check that could not finish is retried right away and its
 });
 
 it('A4: a recheck that could not finish is tried again after 1, 3 and 10 minutes and still confirms the same problem a quarter hour later',async()=>{
-  const {result,check}=startHook(['dns_unresolvable','unknown','throw','unknown','dns_unresolvable']);
+  const {result,check}=startHook(['dns','timeout','throw','timeout','dns']);
   await until(62_000);
   expect(check).toHaveBeenCalledTimes(2);
   expect(phase(result)).toBe('pending');
@@ -345,7 +414,7 @@ it('A4: a recheck that could not finish is tried again after 1, 3 and 10 minutes
 });
 
 it('A4: a round run while a recheck is being retried still counts the same problem as its second sighting',async()=>{
-  const {result,check}=startHook(['dns_unresolvable','unknown','unknown','unknown','dns_unresolvable']);
+  const {result,check}=startHook(['dns','timeout','timeout','timeout','dns']);
   // Rechecks at 61 s, 123 s and 304 s could not finish; the next one is due ten minutes later.
   await until(400_000);
   expect(check).toHaveBeenCalledTimes(4);
@@ -359,7 +428,7 @@ it('A4: a round run while a recheck is being retried still counts the same probl
 });
 
 it('A4: after five rechecks that could not finish it gives up and the link stays 需关注',async()=>{
-  const {result,check}=startHook(['dns_unresolvable','unknown','unknown','unknown','unknown','unknown','unknown','dns_unresolvable']);
+  const {result,check}=startHook(['dns','timeout','timeout','timeout','timeout','timeout','timeout','dns']);
   await until(62_000);
   const waits=[CONFIRM_RETRY_MS[0],CONFIRM_RETRY_MS[1],CONFIRM_RETRY_MS[2],CONFIRM_RETRY_MS[2],CONFIRM_RETRY_MS[2]];
   let at=62_000;
@@ -371,23 +440,125 @@ it('A4: after five rechecks that could not finish it gives up and the link stays
   expect(result.current.popup.shown).toBeNull();
 });
 
-it('A4: turning the patrol off or removing the link drops queued retries',async()=>{
-  const first=startHook(['unknown']);
+it('A4: turning the patrol off drops queued retries',async()=>{
+  const first=startHook(['timeout']);
   await until(1_000);
   act(()=>first.result.current.monitor.setEnabled(false));
   await until(2*HOUR);
   expect(first.check).toHaveBeenCalledTimes(1);
   first.unmount();
-  const second=startHook(['unknown']);
-  await until(2*HOUR+1_000);
-  second.unmount();
-  await until(4*HOUR);
-  expect(second.check).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('G3: deleting a link and editing another drops their queued recheck and retry; only the edited one is checked again',async()=>{
+  const state={...data,links:[link,other]};
+  const {result,rerender,check,unmount}=startHook([
+    // a: fails (recheck queued); b: cannot be checked (retry queued)
+    'dns','timeout',
+    // b after its edit
+    'ok',
+  ],{state});
+  await until(2_500);
+  expect(phase(result,link)).toBe('pending');
+  expect(phase(result,other)).toBe('attention');
+  const edited={...other,updated:'v2'};
+  rerender({blocked:false,state:{...data,links:[edited]}});
+  await until(5_000);
+  // Nothing of the old link and identity is left waiting: next is the regular round.
+  expect(Date.parse(result.current.monitor.nextCheckAt!)-Date.now()).toBeGreaterThan(11*HOUR);
+  await until(3*HOUR);
+  expect(check.mock.calls.map(call=>call[1])).toEqual(['a','b','b']);
+  expect(phase(result,edited)).toBe('healthy');
+  expect(result.current.monitor.getRecord(link)).toBeNull();
+  unmount();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('G1: a failed call keeps the 平台地址 of a shown problem, so the retry does not open the window again',async()=>{
+  const {result,check}=startHook(['dns','dns','throw','dns']);
+  await until(62_000);
+  expect(result.current.popup.shown).toHaveLength(1);
+  act(()=>result.current.popup.close());
+  act(()=>result.current.monitor.runNow());
+  await until(64_000);
+  expect(result.current.monitor.getRecord(link)?.poolId).toBe('pool1');
+  await until(64_000+UNKNOWN_RETRY_MS[0]+2_000);
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(phase(result)).toBe('alert');
+  expect(result.current.popup.shown).toBeNull();
+  await vi.dynamicImportSettled();
+  expect(windowApi.requestUserAttention).toHaveBeenCalledTimes(1);
+});
+
+it('G1: a problem left out of a full window is shown on its own once the others recover',async()=>{
+  const hosts=Array.from({length:7},(_,index)=>`x${index}.example.com`);
+  const wide={...pool,candidates:hosts.map((host,index)=>({id:`x${index}`,prefix:`https://${host}/join?code=`,suffix:'',enabled:true}))};
+  const report=(failing:(index:number)=>boolean):RedirectCheck=>{
+    const targets=hosts.map((host,index):RedirectTargetCheck=>({id:`candidate:x${index}`,role:'mainland',host,primary:index===0,label:`大陆访问地址 ${index+1}`,
+      status:failing(index)?'failed':'passed',reason:failing(index)?'http_missing':'http_success',message:'m',dnsMode:'mainland'}));
+    return {status:'failed',part:'target',reason:'http_missing',message:'m',dnsMode:'system',checkedAt:'',targets,poolId:'pool1',poolName:'示例平台',redirectStatus:'passed'};
+  };
+  const all=report(()=>true);
+  const {result}=startHook([all,all,report(index=>index===6)],{state:{...data,pools:[wide]}});
+  await until(62_000);
+  const first=groupAlerts(result.current.popup.shown!);
+  expect(first.hidden).toBe(1);
+  expect(first.rows.some(row=>row.text.includes('x6.example.com'))).toBe(false);
+  act(()=>result.current.popup.close());
+  act(()=>result.current.monitor.runNow());
+  await until(64_000);
+  expect(groupAlerts(result.current.popup.shown!).rows.map(row=>row.text)).toEqual(['示例平台 的备用大陆访问地址 7 x6.example.com 打开后显示页面不存在']);
+  await vi.dynamicImportSettled();
+  expect(windowApi.requestUserAttention).toHaveBeenCalledTimes(2);
+});
+
+it('G1: "立即巡检" during a round held up by a busy backend starts the whole round again, fresh',async()=>{
+  const state={...data,links:[link,other]};
+  const {result,check}=startHook(['ok','busy','ok','ok'],{state});
+  await until(2_500);
+  expect(result.current.monitor.waitingForBackend).toBe(true);
+  act(()=>result.current.monitor.runNow());
+  await until(5_000);
+  expect(check.mock.calls.map(call=>[call[1],call[2]===true])).toEqual([['a',false],['b',false],['a',true],['b',true]]);
+  expect(result.current.monitor.lastCompletion).not.toBeNull();
+});
+
+it('G2: completing an unfinished sync of the 平台地址 checks its links again and clears the old alert',async()=>{
+  const syncing={...pool,syncStatus:[{accountId:'a',status:'unsynced',message:'尚未写入此账号'}]};
+  const pending:State={...data,pools:[syncing],pendingActions:[{kind:'resume_pool_sync',poolId:'pool1',accountId:null,label:'继续同步'}],pendingOperations:['同步']};
+  const missing:RedirectCheck={status:'failed',part:'redirect',reason:'worker_pool_missing',message:'平台地址在云端缺失',dnsMode:'system',checkedAt:'',targets:[],poolId:'pool1',poolName:'示例平台',redirectStatus:'failed',redirectReason:'worker_pool_missing'};
+  const {result,rerender,check}=startHook([missing,missing,'ok'],{state:pending});
+  await until(62_000);
+  expect(result.current.monitor.summary.alert).toBe(1);
+  act(()=>result.current.popup.close());
+  const done:State={...pending,pools:[{...pool,syncStatus:[{accountId:'a',status:'synced',message:'已同步'}]}],pendingActions:[],pendingOperations:[]};
+  rerender({blocked:false,state:done});
+  await until(70_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(result.current.monitor.summary.alert).toBe(0);
+  expect(phase(result)).toBe('healthy');
+  // The same sync state again does not cause another check.
+  rerender({blocked:false,state:done});
+  await until(5*60_000);
+  expect(check).toHaveBeenCalledTimes(3);
+});
+
+it('G2: rechecking a 平台地址 after a save that changed nothing drops the old alert and checks its links',async()=>{
+  const missing:RedirectCheck={status:'failed',part:'redirect',reason:'worker_pool_missing',message:'平台地址在云端缺失',dnsMode:'system',checkedAt:'',targets:[],poolId:'pool1',poolName:'示例平台',redirectStatus:'failed',redirectReason:'worker_pool_missing'};
+  const {result,check}=startHook([missing,missing,'ok']);
+  await until(62_000);
+  expect(result.current.monitor.summary.alert).toBe(1);
+  act(()=>result.current.monitor.recheckPool('pool1'));
+  await until(64_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(result.current.monitor.summary.alert).toBe(0);
+  expect(phase(result)).toBe('healthy');
+  expect(result.current.popup.shown).toBeNull();
 });
 
 it('A5: a completion saved by 0.1.29 does not postpone the first round that opens the targets',async()=>{
   localStorage.setItem('redirect-monitor-enabled-completed-at',new Date(Date.now()-HOUR).toISOString());
-  const {result,check}=startHook(['passed']);
+  const {result,check}=startHook(['ok']);
   await until(1_500);
   expect(check).toHaveBeenCalledTimes(1);
   expect(localStorage.getItem('redirect-monitor-enabled-completed-at')).toBeNull();
@@ -397,7 +568,7 @@ it('A5: a completion saved by 0.1.29 does not postpone the first round that open
 });
 
 it('B5: rechecks and manual runs skip the success cache; scheduled rounds and retries do not',async()=>{
-  const {result,check}=startHook(['unknown','dns_unresolvable','dns_unresolvable','passed']);
+  const {result,check}=startHook(['timeout','dns','dns','ok']);
   const fresh=()=>check.mock.calls.map(call=>call[2]===true);
   await until(1_000);
   await until(1_000+UNKNOWN_RETRY_MS[0]+1_000);
@@ -406,4 +577,95 @@ it('B5: rechecks and manual runs skip the success cache; scheduled rounds and re
   act(()=>result.current.monitor.runNow());
   await until(1_000+UNKNOWN_RETRY_MS[0]+64_000);
   expect(fresh()).toEqual([false,false,true,true]);
+});
+
+// ---- Reports the Rust backend actually composed (copied from the reviewer's run). They have no
+// target ids or redirect verdict: `withIds` adds them as the current backend sends them. ----
+
+type RustName=keyof typeof rustReports;
+const rustState:State={...data,pools:[{...pool,id:'p',name:'P',candidates:[{id:'one',prefix:'https://example.com/start/',suffix:'',enabled:true},{id:'two',prefix:'https://b.example.com/go/',suffix:'',enabled:true}]}],
+  links:[{...link,poolId:'p'}]};
+const rustLink=rustState.links[0];
+const sameHostState:State={...rustState,pools:[{...rustState.pools![0],candidates:[rustState.pools![0].candidates[0],{id:'two',prefix:'https://example.com/other/',suffix:'',enabled:true}]}]};
+function rust(name:RustName,ids=true):RedirectCheck {
+  const report=structuredClone(rustReports[name]) as RedirectCheck;
+  if(!ids)return report;
+  return {...report,redirectStatus:'passed',redirectReason:'location_match',
+    targets:report.targets!.map(target=>({...target,id:target.role==='official'?'official':target.label.endsWith('1')?'candidate:one':'candidate:two'}))};
+}
+const rustPhase=(result:{current:{monitor:ReturnType<typeof useRedirectMonitor>}})=>result.current.monitor.getRecord(rustLink)?.phase;
+
+it.each([true,false])('Rust reports (ids %s): the primary recovering while the backup times out is a recovery, so its next failure opens the window again',async ids=>{
+  const {result,check}=startHook([rust('a',ids),rust('a',ids),rust('new',ids),rust('a',ids),rust('a',ids)],{state:rustState});
+  await until(62_000);
+  expect(result.current.popup.shown).toHaveLength(1);
+  act(()=>result.current.popup.close());
+  act(()=>result.current.monitor.runNow());
+  await until(64_000);
+  expect(rustPhase(result)).toBe('attention');
+  expect(result.current.monitor.summary.unresolved).toBe(0);
+  expect(result.current.monitor.unresolved).toHaveLength(0);
+  // The backup's retry five minutes on finds the primary broken again: a first sighting...
+  await until(64_000+UNKNOWN_RETRY_MS[0]+2_000);
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(rustPhase(result)).toBe('pending');
+  // ...confirmed a minute later, and shown again.
+  await until(64_000+UNKNOWN_RETRY_MS[0]+64_000);
+  expect(check).toHaveBeenCalledTimes(5);
+  expect(result.current.popup.shown).toHaveLength(1);
+  await vi.dynamicImportSettled();
+  expect(windowApi.requestUserAttention).toHaveBeenCalledTimes(2);
+});
+
+it.each([true,false])('Rust reports (ids %s): when the primary times out on the recheck its pending failure is retried, not dropped',async ids=>{
+  const {result,check}=startHook([rust('ab',ids),rust('b',ids),rust('ab',ids)],{state:rustState});
+  await until(62_000);
+  expect(check).toHaveBeenCalledTimes(2);
+  // The backup is confirmed; the primary waits for its retried recheck.
+  expect(groupAlerts(result.current.popup.shown!).backupOnly).toBe(true);
+  expect(result.current.monitor.getRecord(rustLink)?.faults?.filter(fault=>!fault.confirmed).map(fault=>fault.issue?.host)).toEqual(['example.com']);
+  await until(62_000+CONFIRM_RETRY_MS[0]+2_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  const {rows,backupOnly}=groupAlerts(result.current.popup.shown!);
+  expect(backupOnly).toBe(false);
+  expect(rows.map(row=>row.backup)).toEqual([false,true]);
+});
+
+it('Rust reports with ids: two candidates on one host are two places, and the primary is never described as the backup',async()=>{
+  const {result,check}=startHook([rust('same1'),rust('same2'),rust('both'),rust('both')],{state:sameHostState});
+  await until(62_000);
+  // The backup failed first, then only the primary: neither is a second sighting.
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(rustPhase(result)).toBe('pending');
+  expect(result.current.popup.shown).toBeNull();
+  // Both fail a minute after the primary first did: the primary is confirmed, the backup starts over.
+  await until(123_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(groupAlerts(result.current.popup.shown!).rows.map(row=>[row.text,row.backup])).toEqual([['P 的大陆访问地址 1 example.com 打开后显示页面不存在',false]]);
+  await until(184_000);
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(groupAlerts(result.current.popup.shown!).rows.map(row=>[row.text,row.backup])).toEqual([
+    ['P 的大陆访问地址 1 example.com 打开后显示页面不存在',false],['P 的备用大陆访问地址 2 example.com 打开后显示页面不存在',true]]);
+});
+
+it('Rust reports without ids (older backend): two candidates on one host share a place, and a failing primary still reads as primary',async()=>{
+  const {result}=startHook([rust('same1',false),rust('same2',false),rust('both',false)],{state:sameHostState});
+  await until(62_000);
+  // Known limit without ids: the two addresses cannot be told apart, so this confirms.
+  expect(rustPhase(result)).toBe('alert');
+  expect(groupAlerts(result.current.popup.shown!).backupOnly).toBe(false);
+  act(()=>result.current.monitor.runNow());
+  await until(64_000);
+  expect(groupAlerts(result.current.popup.shown!).rows.map(row=>row.backup)).toEqual([false]);
+});
+
+it.each([true,false])('Rust reports (ids %s): the primary answering 404 and 5xx by turns is confirmed on the second check',async ids=>{
+  const steps=Array.from({length:200},(_,index)=>rust(index%2?'five':'a',ids));
+  const {result,check}=startHook(steps,{state:rustState});
+  await until(62_000);
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(rustPhase(result)).toBe('alert');
+  expect(result.current.popup.shown).toHaveLength(1);
+  await until(2*HOUR);
+  expect(check).toHaveBeenCalledTimes(2);
 });

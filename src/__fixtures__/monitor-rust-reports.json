@@ -1,0 +1,338 @@
+{
+ "a": {
+  "checkedAt": "2026-12-14T16:15:03.658421+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": true,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "b.example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 b.example.com 能正常打开。",
+    "primary": false,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   }
+  ]
+ },
+ "ab": {
+  "checkedAt": "2026-12-14T16:15:03.659209+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。另有 1 个目标地址也打不开。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": true,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "b.example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 b.example.com 打开后显示页面不存在。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": false,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   }
+  ]
+ },
+ "b": {
+  "checkedAt": "2026-12-14T16:15:03.659312+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 2 b.example.com 打开后显示页面不存在。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 这次没能确认能不能打开（连接超时），过一会儿会再查。",
+    "primary": true,
+    "reason": "request_timeout",
+    "role": "mainland",
+    "status": "unknown"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "b.example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 b.example.com 打开后显示页面不存在。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": false,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   }
+  ]
+ },
+ "both": {
+  "checkedAt": "2026-12-14T16:15:03.659678+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。另有 1 个目标地址也打不开。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": true,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 example.com 打开后显示页面不存在。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": false,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   }
+  ]
+ },
+ "five": {
+  "checkedAt": "2026-12-14T16:15:03.659466+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 1 example.com 的网站服务器报错，大陆访客点这条短链会打不开。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_server_error",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 的网站服务器报错，大陆访客点这条短链会打不开。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": true,
+    "reason": "http_server_error",
+    "role": "mainland",
+    "status": "failed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "b.example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 b.example.com 能正常打开。",
+    "primary": false,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   }
+  ]
+ },
+ "new": {
+  "checkedAt": "2026-12-14T16:15:03.659396+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 2 b.example.com 这次没能确认能不能打开（连接超时），过一会儿会再查。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "request_timeout",
+  "status": "unknown",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "b.example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 b.example.com 这次没能确认能不能打开（连接超时），过一会儿会再查。",
+    "primary": false,
+    "reason": "request_timeout",
+    "role": "mainland",
+    "status": "unknown"
+   }
+  ]
+ },
+ "same1": {
+  "checkedAt": "2026-12-14T16:15:03.659538+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 2 example.com 打开后显示页面不存在。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 example.com 打开后显示页面不存在。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": false,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   }
+  ]
+ },
+ "same2": {
+  "checkedAt": "2026-12-14T16:15:03.659615+00:00",
+  "dnsMode": "system",
+  "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 1",
+    "message": "大陆访问地址 1 example.com 打开后显示页面不存在，大陆访客点这条短链会看到出错的页面。请到「平台地址」页给「P」换一个能用的大陆访问地址。",
+    "primary": true,
+    "reason": "http_missing",
+    "role": "mainland",
+    "status": "failed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "label": "大陆访问地址 2",
+    "message": "大陆访问地址 2 example.com 能正常打开。",
+    "primary": false,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   }
+  ]
+ }
+}
