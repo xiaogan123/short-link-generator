@@ -406,6 +406,125 @@ impl Database {
         None
     }
 
+    /// Accounts whose cloud a pending record may still change, when that can
+    /// be told for sure. `None` means it cannot (a record of unknown or old
+    /// wording, a host no account here covers, a platform address deletion,
+    /// which looks at every account), so the record counts for every
+    /// account.
+    pub(crate) fn record_accounts(&self, entry: &str) -> Option<Vec<String>> {
+        let matches_journal = |journal: &str| {
+            !journal.is_empty()
+                && (entry == journal
+                    || entry
+                        .strip_prefix(journal)
+                        .is_some_and(|rest| rest.starts_with('：')))
+        };
+        if let Some(p) = self
+            .pending_pool_changes
+            .iter()
+            .find(|p| matches_journal(&p.journal))
+        {
+            return self.pool_change_accounts(p);
+        }
+        if let Some(p) = self
+            .pending_monitor_changes
+            .iter()
+            .find(|p| matches_journal(&p.journal))
+        {
+            return Some(vec![p.account_id.clone()]);
+        }
+        if let Some(p) = self
+            .pending_selftest_rotations
+            .iter()
+            .find(|p| matches_journal(&p.journal))
+        {
+            return Some(vec![p.account_id.clone()]);
+        }
+        if let Some(p) = self
+            .pending_worker_upgrades
+            .iter()
+            .find(|p| matches_journal(&p.journal))
+        {
+            return Some(vec![p.account_id.clone()]);
+        }
+        let id = entry.split_once('：').map_or(entry, |(id, _)| id);
+        // Records that name their account: "<kind> <account ID> (<random>)".
+        for kind in [
+            "重置自检密钥 ",
+            "清理账号 ",
+            "启用监测 ",
+            "关闭监测 ",
+            "升级 Worker ",
+        ] {
+            if let Some(rest) = id.strip_prefix(kind) {
+                let (account, tail) = rest.split_once(' ')?;
+                if account.is_empty() || !tail.starts_with('(') {
+                    return None;
+                }
+                return Some(vec![account.to_owned()]);
+            }
+        }
+        // Records that name a host: every account that lists the host or
+        // has a zone covering it.
+        for kind in [
+            "添加域名 ",
+            "移除域名 ",
+            "保存链接 ",
+            "删除链接 ",
+            "修复 DNS ",
+        ] {
+            if let Some(rest) = id.strip_prefix(kind) {
+                let host = &rest[..rest.find([' ', '（']).unwrap_or(rest.len())];
+                if host.is_empty() {
+                    return None;
+                }
+                let mut accounts: Vec<String> = Vec::new();
+                for account in &self.accounts {
+                    let covers = self
+                        .domains
+                        .iter()
+                        .any(|d| d.host == host && d.account_id == account.id)
+                        || account
+                            .zones
+                            .iter()
+                            .any(|z| host == z.name || host.ends_with(&format!(".{}", z.name)));
+                    if covers {
+                        accounts.push(account.id.clone());
+                    }
+                }
+                return (!accounts.is_empty()).then_some(accounts);
+            }
+        }
+        None
+    }
+
+    /// Accounts an unfinished platform address change may still write to:
+    /// its new and its previous account list. A deletion looks at every
+    /// account, so it is `None` (all of them), as is a change naming none.
+    pub(crate) fn pool_change_accounts(&self, change: &PendingPoolChange) -> Option<Vec<String>> {
+        if change.deleting {
+            return None;
+        }
+        let mut accounts: Vec<String> = Vec::new();
+        let previous = change.previous.iter().flat_map(|p| {
+            p.account_ids
+                .iter()
+                .chain(p.sync_status.iter().map(|s| &s.account_id))
+        });
+        for id in change
+            .pool
+            .account_ids
+            .iter()
+            .chain(change.pool.sync_status.iter().map(|s| &s.account_id))
+            .chain(previous)
+        {
+            if !accounts.contains(id) {
+                accounts.push(id.clone());
+            }
+        }
+        (!accounts.is_empty()).then_some(accounts)
+    }
+
     /// For a record that may be cleared by hand but that one more click
     /// usually finishes: where that click is. Advice only; it never blocks
     /// clearing the record.

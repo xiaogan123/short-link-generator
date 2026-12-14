@@ -514,8 +514,13 @@ async fn pending_upgrade_blocks_affected_account_and_preserves_other_accounts() 
     assert!(backend
         .prepare_change(&json!({"kind":"rotate_selftest","accountId":"acct2"}))
         .is_ok());
+    // The pending upgrade record names acct1, so it no longer blocks the
+    // upgrade of another account.
     assert!(backend
         .prepare_change(&json!({"kind":"upgrade_worker","accountId":"acct2"}))
+        .is_ok());
+    assert!(backend
+        .prepare_change(&json!({"kind":"upgrade_worker","accountId":"acct1"}))
         .is_err());
     assert_eq!(backend.db.pending_worker_upgrades.len(), 1);
 }
@@ -1743,4 +1748,191 @@ async fn upgrade_blockers_name_the_pending_operation_and_account() {
     assert!(error.starts_with("账户「账号 1」："), "{error}");
     assert!(error.contains("云端跳转服务升级尚未核对"), "{error}");
     assert!(error.contains("「继续核对升级」"), "{error}");
+}
+
+/// A second account with its own zone and resources.
+fn second_account(backend: &mut Backend) {
+    let mut other = backend.db.accounts[0].clone();
+    other.id = "acct2".into();
+    other.label = "账号 2".into();
+    other.zones[0].id = "zone2".into();
+    other.zones[0].name = "example.net".into();
+    other.zones[0].account_id = "acct2".into();
+    other.resources = Some(Resources {
+        script: "edge-two".into(),
+        namespace: "ns2".into(),
+    });
+    backend.db.accounts.push(other);
+    keyring_set("acct2", "token", "second-test-token").unwrap();
+}
+
+fn upgrade_allowed(backend: &mut Backend, account_id: &str) -> bool {
+    backend
+        .prepare_change(&json!({"kind":"upgrade_worker","accountId":account_id}))
+        .is_ok()
+}
+
+/// A pending record tied to one account blocks only that account's upgrade;
+/// one that cannot be tied to accounts blocks every account. The refusal
+/// still names the record and where to handle it.
+#[tokio::test]
+async fn pending_records_block_only_the_upgrade_of_their_own_account() {
+    let (_server, mut backend, _guard) = fixture().await;
+    second_account(&mut backend);
+    let pool_change = |accounts: &[&str], previous: Option<&[&str]>, deleting: bool| {
+        let mut pool = tests::sample_pool();
+        pool.account_ids = accounts.iter().map(|id| id.to_string()).collect();
+        PendingPoolChange {
+            previous: previous.map(|ids| {
+                let mut old = tests::sample_pool();
+                old.account_ids = ids.iter().map(|id| id.to_string()).collect();
+                old
+            }),
+            pool,
+            journal: "同步平台地址 pool1 (p)".into(),
+            deleting,
+        }
+    };
+    type Setup = Box<dyn Fn(&mut Database)>;
+    let own: Vec<(&str, Setup)> = vec![
+        (
+            "host in acct1's zone",
+            Box::new(|db: &mut Database| {
+                db.pending_operations =
+                    vec!["保存链接 example.com / short (abc)：写入结果不确定，需要人工核对".into()];
+            }),
+        ),
+        (
+            "subdomain listed for acct1",
+            Box::new(|db: &mut Database| {
+                db.pending_operations =
+                    vec!["添加域名 go.example.com (abc)：云端结果不确定，需要人工核对".into()];
+            }),
+        ),
+        (
+            "account named in the record",
+            Box::new(|db: &mut Database| {
+                db.pending_operations =
+                    vec!["清理账号 acct1 (c)：Worker 删除结果不确定，请核对后继续清理".into()];
+            }),
+        ),
+        (
+            "legacy key reset",
+            Box::new(|db: &mut Database| {
+                db.pending_operations = vec!["重置自检密钥 acct1 (r)：云端结果不确定".into()];
+            }),
+        ),
+        (
+            "monitor change",
+            Box::new(|db: &mut Database| {
+                db.pending_operations = vec!["启用监测 acct1 (m)".into()];
+                db.pending_monitor_changes.push(PendingMonitorChange {
+                    account_id: "acct1".into(),
+                    endpoint: "https://probe.example/check".into(),
+                    enabled: true,
+                    journal: "启用监测 acct1 (m)".into(),
+                });
+            }),
+        ),
+        (
+            "key rotation",
+            Box::new(|db: &mut Database| {
+                db.pending_operations = vec!["重置自检密钥 acct1 (x)".into()];
+                db.pending_selftest_rotations.push(PendingSelftestRotation {
+                    account_id: "acct1".into(),
+                    script: "edge-one".into(),
+                    namespace: "ns1".into(),
+                    journal: "重置自检密钥 acct1 (x)".into(),
+                    status: SelftestRotationStatus::Staged,
+                });
+            }),
+        ),
+        (
+            "pool sync on acct1 only",
+            Box::new(move |db: &mut Database| {
+                db.pending_operations = vec!["同步平台地址 pool1 (p)".into()];
+                db.pending_pool_changes = vec![pool_change(&["acct1"], Some(&["acct1"]), false)];
+            }),
+        ),
+    ];
+    for (case, setup) in &own {
+        backend.db.pending_operations.clear();
+        backend.db.pending_monitor_changes.clear();
+        backend.db.pending_selftest_rotations.clear();
+        backend.db.pending_pool_changes.clear();
+        setup(&mut backend.db);
+        let error = backend
+            .prepare_change(&json!({"kind":"upgrade_worker","accountId":"acct1"}))
+            .unwrap_err();
+        assert!(
+            error.contains("再升级此账户的云端跳转服务"),
+            "{case}: {error}"
+        );
+        assert!(upgrade_allowed(&mut backend, "acct2"), "{case}");
+    }
+    let every: Vec<(&str, Setup)> = vec![
+        (
+            "unknown wording",
+            Box::new(|db: &mut Database| {
+                db.pending_operations = vec!["旧版检测密钥操作待确认".into()];
+            }),
+        ),
+        (
+            "host no account covers",
+            Box::new(|db: &mut Database| {
+                db.pending_operations =
+                    vec!["添加域名 example.org (abc)：云端结果不确定，需要人工核对".into()];
+            }),
+        ),
+        (
+            "pool deletion",
+            Box::new(move |db: &mut Database| {
+                db.pending_operations = vec!["同步平台地址 pool1 (p)".into()];
+                db.pending_pool_changes = vec![pool_change(&["acct1"], None, true)];
+            }),
+        ),
+        (
+            "pool moving from acct2 to acct1",
+            Box::new(move |db: &mut Database| {
+                db.pending_operations = vec!["同步平台地址 pool1 (p)".into()];
+                db.pending_pool_changes = vec![pool_change(&["acct1"], Some(&["acct2"]), false)];
+            }),
+        ),
+        (
+            "pool sync record without its own record",
+            Box::new(move |db: &mut Database| {
+                db.pending_pool_changes = vec![pool_change(&["acct1", "acct2"], None, false)];
+            }),
+        ),
+    ];
+    for (case, setup) in &every {
+        backend.db.pending_operations.clear();
+        backend.db.pending_pool_changes.clear();
+        setup(&mut backend.db);
+        for account in ["acct1", "acct2"] {
+            let error = backend
+                .prepare_change(&json!({"kind":"upgrade_worker","accountId":account}))
+                .unwrap_err();
+            assert!(
+                error.contains("再升级此账户的云端跳转服务"),
+                "{case} {account}: {error}"
+            );
+        }
+    }
+    // The refusal names the record that blocks this account, not another
+    // account's record listed before it, and counts only those.
+    backend.db.pending_pool_changes.clear();
+    backend.db.pending_operations = vec![
+        "保存链接 example.net / other (n)：写入结果不确定，需要人工核对".into(),
+        "保存链接 example.com / short (abc)：写入结果不确定，需要人工核对".into(),
+    ];
+    assert_eq!(
+        backend
+            .prepare_change(&json!({"kind":"upgrade_worker","accountId":"acct1"}))
+            .unwrap_err(),
+        "请先到页面上方「查看待处理记录」里核对并清除：保存链接 example.com / short (abc)：写入结果不确定，需要人工核对（共 1 项），再升级此账户的云端跳转服务"
+    );
+    backend.db.pending_operations.clear();
+    assert!(upgrade_allowed(&mut backend, "acct1"));
+    assert!(upgrade_allowed(&mut backend, "acct2"));
 }

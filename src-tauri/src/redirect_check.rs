@@ -35,6 +35,9 @@ struct RedirectSnapshot {
     targets: Vec<targets::Target>,
     /// Id and name of the 平台地址 a template link uses.
     pool: Option<(String, String)>,
+    /// That 平台地址 has an unfinished sync, so 「继续同步」 is the way out
+    /// when its cloud copy is missing, not saving it again.
+    pool_sync_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,11 +218,19 @@ fn snapshot(backend: &Backend, domain_id: &str, slug: &str) -> Result<RedirectSn
         }
         _ => return Err("短链接的平台地址配置不完整，无法检查跳转".into()),
     };
+    let pool_sync_pending = pool.as_ref().is_some_and(|(id, _)| {
+        backend
+            .db
+            .pending_pool_changes
+            .iter()
+            .any(|p| &p.pool.id == id && !p.deleting)
+    });
     Ok(RedirectSnapshot {
         source,
         expected,
         targets,
         pool,
+        pool_sync_pending,
     })
 }
 
@@ -284,6 +295,11 @@ fn classify(status: StatusCode, location: Option<&str>, expected: &[String]) -> 
         "网站返回了未明确的响应，暂不能判断跳转",
     )
 }
+
+/// `worker_pool_missing` for a 平台地址 whose sync is unfinished: saving it
+/// again through 「编辑地址」 is refused or only resumes that sync, so the
+/// text points to the button that finishes it.
+const POOL_MISSING_WHILE_SYNCING: &str = "这组平台地址在云端缺失，访客现在打不开。它上次的同步还没做完，请点页面上方“……项变更可继续处理”那一栏里的「继续同步」把它做完";
 
 /// A 503 the Worker produced itself: visitors cannot open the link now.
 /// Other 5xx (for example a passing Cloudflare hiccup) stay unknown.
@@ -494,12 +510,15 @@ async fn check_link_redirect_with(
     };
     // The backend mutex is dropped before DNS or transport work begins.
     let used_public = AtomicBool::new(false);
-    let first = bounded_result(
+    let mut first = bounded_result(
         PROBE_BUDGET,
         &used_public,
         run_probe(&snapshot, net, &used_public),
     )
     .await;
+    if snapshot.pool_sync_pending && first.0 .1 == "worker_pool_missing" {
+        first.0 .2 = POOL_MISSING_WHILE_SYNCING;
+    }
     // A wrong or missing redirect already decides the result.
     let checked = if first.0 .0 == ResultStatus::Failed {
         Vec::new()
@@ -1004,6 +1023,47 @@ mod tests {
         );
         assert!(mock_key_reads().lock().unwrap().is_empty());
         assert!(cloud.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A missing cloud copy of a 平台地址 says to save it again, unless its
+    /// sync is unfinished: then the way out is 「继续同步」.
+    #[tokio::test]
+    async fn a_missing_pool_with_an_unfinished_sync_points_to_continue_sync() {
+        for pending in [false, true] {
+            let (_cloud, mut backend, _guard) = fixture().await;
+            pool_link_backend(&mut backend, &["mirror.example"]);
+            if pending {
+                backend
+                    .db
+                    .pending_pool_changes
+                    .push(model::PendingPoolChange {
+                        pool: backend.db.pools[0].clone(),
+                        previous: None,
+                        journal: "同步平台地址 pool1 (p)".into(),
+                        deleting: false,
+                    });
+            }
+            let state = AppState(Mutex::new(backend));
+            let web = MockServer::start().await;
+            head(
+                &web,
+                "/example.com/go/Ab_1",
+                ResponseTemplate::new(503).insert_header("x-reason", "pool_missing"),
+            )
+            .await;
+            let net = FakeNet::new(&web.uri());
+            let value = run(&state, &net, &targets::Cache::new(Duration::from_secs(600))).await;
+            assert_eq!(value["status"], "failed", "{value}");
+            assert_eq!(value["reason"], "worker_pool_missing");
+            let message = value["message"].as_str().unwrap();
+            if pending {
+                assert_eq!(message, POOL_MISSING_WHILE_SYNCING);
+                assert!(message.contains("「继续同步」"), "{message}");
+                assert!(!message.contains("编辑地址"), "{message}");
+            } else {
+                assert!(message.contains("点这组地址的「编辑地址」"), "{message}");
+            }
+        }
     }
 
     #[tokio::test]

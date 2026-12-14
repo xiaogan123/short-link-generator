@@ -271,8 +271,10 @@ impl Backend {
     fn require_upgrade_start(&self, account_id: &str) -> Result<(), String> {
         self.require_credentials(account_id)?;
         self.require_no_worker_upgrade(account_id)?;
-        // Unknown and legacy journals are blockers too. A fresh upgrade must not
-        // overlap any unfinished operation that may change remote settings.
+        // A fresh upgrade must not overlap an unfinished operation that may
+        // still change this account's cloud. A record tied to other accounts
+        // only does not block it; a record that cannot be tied to accounts
+        // (unknown or old wording among them) blocks every account.
         let label = |id: &str| {
             self.db
                 .accounts
@@ -280,8 +282,17 @@ impl Backend {
                 .find(|a| a.id == id)
                 .map_or_else(|| id.to_owned(), |a| format!("「{}」", a.label))
         };
-        if let Some(first) = self.db.pending_operations.first() {
-            let count = self.db.pending_operations.len();
+        let concerns = |accounts: Option<Vec<String>>| {
+            accounts.is_none_or(|ids| ids.iter().any(|id| id == account_id))
+        };
+        let blocking: Vec<&String> = self
+            .db
+            .pending_operations
+            .iter()
+            .filter(|entry| concerns(self.db.record_accounts(entry)))
+            .collect();
+        if let Some(first) = blocking.first().copied() {
+            let count = blocking.len();
             // A record with its own entry cannot be cleared by hand.
             return Err(match self.db.dedicated_recovery_entry(first) {
                 Some(place) => format!(
@@ -298,23 +309,38 @@ impl Backend {
                 },
             });
         }
-        let blocker = if !self.db.pending_pool_changes.is_empty() {
-            Some(format!(
-                "平台地址同步（共 {} 项）",
-                self.db.pending_pool_changes.len()
-            ))
-        } else if let Some(first) = self.db.pending_monitor_changes.first() {
+        let pools = self
+            .db
+            .pending_pool_changes
+            .iter()
+            .filter(|p| concerns(self.db.pool_change_accounts(p)))
+            .count();
+        let monitors: Vec<_> = self
+            .db
+            .pending_monitor_changes
+            .iter()
+            .filter(|p| p.account_id == account_id)
+            .collect();
+        let rotations: Vec<_> = self
+            .db
+            .pending_selftest_rotations
+            .iter()
+            .filter(|p| p.account_id == account_id)
+            .collect();
+        let blocker = if pools > 0 {
+            Some(format!("平台地址同步（共 {pools} 项）"))
+        } else if let Some(first) = monitors.first() {
             Some(format!(
                 "账户{}的监测名单同步（共 {} 项）",
                 label(&first.account_id),
-                self.db.pending_monitor_changes.len()
+                monitors.len()
             ))
         } else {
-            self.db.pending_selftest_rotations.first().map(|first| {
+            rotations.first().map(|first| {
                 format!(
                     "账户{}的检测密钥轮换（共 {} 项）",
                     label(&first.account_id),
-                    self.db.pending_selftest_rotations.len()
+                    rotations.len()
                 )
             })
         };

@@ -257,7 +257,29 @@ fn stale_zone_check() -> DomainCheck {
 /// its route is gone, or its prefix config is gone. Only these lead to the
 /// read-only check for a half-finished removal.
 const DOMAIN_ROUTE_CHANGED: &str = "Worker 路由已变化，请刷新或找回";
-const DOMAIN_CONFIG_LOST: &str = "云端域名配置已丢失";
+/// Said only after `CONFIG_SYNC_WAIT` of empty reads (see
+/// `read_domain_config_settled`).
+const DOMAIN_CONFIG_LOST: &str = "云端暂时读不到这个域名的配置。如果是刚添加的域名，云端同步要一分钟左右，请稍后再试；过几分钟还是这样，说明云端这个域名的配置确实不见了，请到「域名管理」对它点「移除域名」，再重新添加（它下面的短链接要重新建）";
+
+/// How long an empty read of a domain's prefix config `c:<host>` is repeated
+/// before it counts as gone. Cloudflare can keep answering "no value" for
+/// about a minute after a key that was read while still missing is written:
+/// exactly what adding a domain does (it looks before it writes).
+const CONFIG_SYNC_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(60)
+} else {
+    Duration::from_secs(60)
+};
+/// Pause between those repeated reads.
+const CONFIG_SYNC_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(15)
+} else {
+    Duration::from_secs(5)
+};
+/// A removal that found the prefix config missing but could not confirm the
+/// cloud holds only what an interrupted removal leaves. `DOMAIN_CONFIG_LOST`
+/// would send the user back to the same 「移除域名」 click.
+const REMOVAL_CONFIG_UNREADABLE: &str = "云端暂时读不到这个域名的配置，也没法确认云端只剩本机认识的短链接和转发规则，为了不误删，这次没有移除，本机和云端都没有改动。如果是刚添加的域名，请过一两分钟再点一次「移除域名」；一直这样请联系维护的人";
 
 /// Ends a domain-removal error that a later removal can finish.
 const REMOVAL_RETRY_HINT: &str = "再点一次「移除域名」会接着做完";
@@ -1046,6 +1068,9 @@ fn revived_links_note(count: usize) -> String {
 /// Refusal to save a link whose platform address copy `p:{id}` is recorded as
 /// synced but missing in the cloud.
 const POOL_COPY_MISSING_FOR_LINK: &str = "这条链接用的平台地址在云端的副本不见了。请到「平台地址」页点这组地址的「编辑地址」，不用改内容，直接保存一次，再回来保存链接";
+/// A backup's 平台地址 has no cloud copy on one of its accounts (see
+/// `Backend::backup_pool_missing_step` for what the text adds).
+const BACKUP_POOL_MISSING: &str = "云端缺少备份平台地址";
 /// Recovery found two routes of this tool for one host and stopped before
 /// changing anything on this computer.
 fn duplicate_route_message(host: &str, first: &str, second: &str) -> String {
@@ -4041,7 +4066,7 @@ impl Backend {
                         .read_value(&token, id, &resources.namespace, &format!("p:{}", pool.id))
                         .await
                         .map_err(problem)?
-                        .ok_or("云端缺少备份平台地址")?;
+                        .ok_or(BACKUP_POOL_MISSING)?;
                     let remote: Value =
                         serde_json::from_str(&raw).map_err(|_| "云端平台地址格式无效")?;
                     if !pools::matching_cloud_value(&pool, &remote) {
@@ -4051,10 +4076,14 @@ impl Backend {
                 }
                 .await;
                 checked.map_err(|e| {
-                    format!(
+                    let mut message = format!(
                         "备份中的平台地址「{}」（账户「{}」）：{e}。没有导入任何内容，本机配置未改变",
                         pool.name, account.label
-                    )
+                    );
+                    if e == BACKUP_POOL_MISSING {
+                        message.push_str(&self.backup_pool_missing_step(&pool, id));
+                    }
+                    message
                 })?;
                 pool.sync_status.push(PoolSyncStatus {
                     account_id: id.clone(),
@@ -4269,23 +4298,84 @@ impl Backend {
         }) {
             return Err(DOMAIN_ROUTE_CHANGED.into());
         }
-        let config = self
-            .cloud
-            .read_value(
-                token,
-                &account.id,
-                &resources.namespace,
-                &format!("c:{}", domain.host),
-            )
-            .await
-            .map_err(problem)?
-            .ok_or(DOMAIN_CONFIG_LOST)?;
+        // An unfinished removal of this host on record means an empty answer
+        // is what that removal left: no reason to wait for it.
+        let config = if self.has_removal_record(&domain.host) {
+            self.cloud
+                .read_value(
+                    token,
+                    &account.id,
+                    &resources.namespace,
+                    &format!("c:{}", domain.host),
+                )
+                .await
+        } else {
+            self.read_domain_config_settled(token, &account.id, &resources.namespace, &domain.host)
+                .await
+        }
+        .map_err(problem)?
+        .ok_or(DOMAIN_CONFIG_LOST)?;
         let config: Value =
             serde_json::from_str(&config).map_err(|_| "云端域名配置损坏".to_string())?;
         if config["prefix"].as_str() != Some(domain.prefix.as_str()) {
             return Err("云端前缀与本机不一致".into());
         }
         Ok(resources)
+    }
+
+    /// What to do when a backup's 平台地址 has no cloud copy on `account_id`.
+    /// Importing never writes to the cloud, so the copy has to be written
+    /// first: saving the same 平台地址 again writes it to each of its
+    /// accounts where it is missing. That works here only when this computer
+    /// has the same 平台地址 for that account.
+    fn backup_pool_missing_step(&self, pool: &Pool, account_id: &str) -> String {
+        let here = self.db.pools.iter().any(|local| {
+            local.id == pool.id
+                && local.account_ids.iter().any(|id| id == account_id)
+                && pools::cloud_value(local) == pools::cloud_value(pool)
+        });
+        if here {
+            format!(
+                "。导入备份不会往云端写东西，要先把它补回云端：请到「平台地址」页点「{}」的「编辑地址」，不用改内容，直接保存一次，再导入这份备份",
+                pool.name
+            )
+        } else {
+            "。导入备份不会往云端写东西，要先把它补回云端：请在原来管理这组地址的那台电脑上，到「平台地址」页点它的「编辑地址」，不用改内容，直接保存一次，再回来导入这份备份".into()
+        }
+    }
+
+    /// True when an unfinished removal of `host` is on record.
+    fn has_removal_record(&self, host: &str) -> bool {
+        let prefix = format!("移除域名 {host} (");
+        self.db
+            .pending_operations
+            .iter()
+            .any(|entry| entry.starts_with(&prefix))
+    }
+
+    /// Reads the prefix config `c:<host>` of a domain this computer lists.
+    /// An empty answer is read again every `CONFIG_SYNC_RETRY` until
+    /// `CONFIG_SYNC_WAIT` has passed (a domain added a moment ago); a value
+    /// or a failed read returns at once.
+    async fn read_domain_config_settled(
+        &self,
+        token: &str,
+        account_id: &str,
+        namespace: &str,
+        host: &str,
+    ) -> Result<Option<String>, CloudError> {
+        let key = format!("c:{host}");
+        let started = Instant::now();
+        loop {
+            let value = self
+                .cloud
+                .read_value(token, account_id, namespace, &key)
+                .await?;
+            if value.is_some() || started.elapsed() + CONFIG_SYNC_RETRY > CONFIG_SYNC_WAIT {
+                return Ok(value);
+            }
+            tokio::time::sleep(CONFIG_SYNC_RETRY).await;
+        }
     }
 
     /// Checks the owned manifest, Worker bindings and Worker source. Returns
@@ -6396,6 +6486,7 @@ impl Backend {
                         self.finish_interrupted_removal(&domain, &token, leftover)
                             .await
                     }
+                    None if error == DOMAIN_CONFIG_LOST => Err(REMOVAL_CONFIG_UNREADABLE.into()),
                     None => Err(error),
                 };
             }
@@ -7528,17 +7619,29 @@ impl Backend {
                     return Err(duplicate_route_message(host, first, pattern));
                 }
                 recovered_hosts.insert(host.to_owned(), pattern.to_owned());
-                let Some(raw) = self
-                    .cloud
-                    .read_value(
-                        &token,
-                        account_id,
-                        &resources.namespace,
-                        &format!("c:{host}"),
-                    )
-                    .await
-                    .map_err(problem)?
-                else {
+                // A host this computer lists for this account may have been
+                // added a moment ago: an empty answer is read again for a
+                // while before the host is skipped (and dropped from this
+                // computer). Not when its removal is on record.
+                let listed = self
+                    .db
+                    .domains
+                    .iter()
+                    .any(|d| d.host == host && d.account_id == account_id);
+                let config = if listed && !self.has_removal_record(host) {
+                    self.read_domain_config_settled(&token, account_id, &resources.namespace, host)
+                        .await
+                } else {
+                    self.cloud
+                        .read_value(
+                            &token,
+                            account_id,
+                            &resources.namespace,
+                            &format!("c:{host}"),
+                        )
+                        .await
+                };
+                let Some(raw) = config.map_err(problem)? else {
                     // A route whose prefix config is gone is what an
                     // interrupted removal leaves behind. It serves nothing;
                     // skip it and recover the other domains, unless this
@@ -7556,13 +7659,7 @@ impl Backend {
                         )
                         .await
                         .map_err(problem)?;
-                    if !links.is_empty()
-                        && self
-                            .db
-                            .domains
-                            .iter()
-                            .any(|d| d.host == host && d.account_id == account_id)
-                    {
+                    if !links.is_empty() && listed {
                         return Err(format!(
                             "域名 {host} 的转发规则还在，但前缀配置已经不在，云端还留着它的短链接。为了不丢本机记录，这次没有找回。如果这个域名本来就是要移除的，请到「域名管理」对它再点一次「移除域名」；否则请联系维护的人"
                         ));
@@ -8597,6 +8694,43 @@ mod tests {
         let persisted: Database =
             serde_json::from_slice(&fs::read(&backend.path).unwrap()).unwrap();
         assert_eq!(persisted.accounts[0].label, "Changed");
+    }
+
+    /// A backup 平台地址 without its cloud copy: the refusal says how to put
+    /// the copy back first, on this computer when it has the same 平台地址
+    /// for that account, otherwise on the computer that manages it.
+    #[tokio::test]
+    async fn import_with_a_missing_cloud_pool_says_how_to_write_it_back_first() {
+        for here in [true, false] {
+            let (server, mut backend, _guard) = fixture().await;
+            let pool = sample_pool();
+            if here {
+                backend.db.pools.push(pool.clone());
+            }
+            let before = backend.database_snapshot();
+            Mock::given(method("GET"))
+                .and(path(
+                    "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/p%3Apool1",
+                ))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            let backup = json!({"schema":SCHEMA,"accounts":[],"domains":[],"links":[],
+                "pools":[{"id":pool.id,"name":pool.name,"official":pool.official,
+                    "candidates":pool.candidates,"updated":pool.updated,
+                    "accountIds":pool.account_ids}]});
+            let error = backend
+                .import_config(&backup.to_string())
+                .await
+                .unwrap_err();
+            assert!(error.starts_with("备份中的平台地址「测试平台地址」（账户「账号 1」）：云端缺少备份平台地址。没有导入任何内容，本机配置未改变。导入备份不会往云端写东西"), "{error}");
+            if here {
+                assert!(error.ends_with("请到「平台地址」页点「测试平台地址」的「编辑地址」，不用改内容，直接保存一次，再导入这份备份"), "{error}");
+            } else {
+                assert!(error.contains("在原来管理这组地址的那台电脑上"), "{error}");
+            }
+            assert_eq!(backend.database_snapshot(), before);
+        }
     }
 
     pub(super) fn url_link(slug: &str, cn: &str, default: &str) -> Link {

@@ -396,13 +396,14 @@ export default function App() {
   const [testingAutomaticDns, setTestingAutomaticDns] = useState(false);
   // Links whose check request has not returned yet, even after "取消等待".
   const [checkingKeys, setCheckingKeys] = useState<ReadonlySet<string>>(() => new Set());
-  // Result of the quiet check that runs after saving a link; shown in a notice, not a window.
-  const [autoCheck, setAutoCheck] = useState<{
+  // Results of the quiet check that runs after saving a link; shown in notices, not a window.
+  // Problems of different links stay side by side until each is read or closed.
+  const [autoChecks, setAutoChecks] = useState<{
     url: string;
     outcome: "passed" | "failed" | "unknown";
     view: NonNullable<typeof testResult>;
     targets: TargetReport;
-  } | null>(null);
+  }[]>([]);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [updatePhase, setUpdatePhase] = useState<"checking" | "downloading" | "verifying" | "installing" | null>(null);
@@ -573,10 +574,18 @@ export default function App() {
   }, [notice]);
   useEffect(() => {
     // A passing automatic check fades like other notices; a problem stays until read.
-    if (autoCheck?.outcome !== "passed") return;
-    const id = window.setTimeout(() => setAutoCheck(null), 5000);
+    if (!autoChecks.some((item) => item.outcome === "passed")) return;
+    const id = window.setTimeout(() => setAutoChecks((current) => current.filter((item) => item.outcome !== "passed")), 5000);
     return () => clearTimeout(id);
-  }, [autoCheck]);
+  }, [autoChecks]);
+  // A confirmation that waits on the cloud for long gets a line saying so.
+  const [applySlow, setApplySlow] = useState(false);
+  useEffect(() => {
+    setApplySlow(false);
+    if (mutation !== "apply") return;
+    const id = window.setTimeout(() => setApplySlow(true), 8000);
+    return () => clearTimeout(id);
+  }, [mutation]);
 
   async function withMutation(kind: string, work: () => Promise<void>) {
     if (mutationRef.current) return;
@@ -2139,7 +2148,7 @@ export default function App() {
         closeDetection();
         activeDetectionKey.current = key;
         adoptedDetection.current[key] = ++detectionSequence.current;
-        setAutoCheck((current) => current && autoCheckKey(current) === key ? null : current);
+        setAutoChecks((current) => current.filter((item) => autoCheckKey(item) !== key));
         setTestingLink(url);
         setError("");
         return;
@@ -2163,7 +2172,7 @@ export default function App() {
       delete adoptedDetection.current[key];
     } else {
       closeDetection();
-      setAutoCheck((current) => current && autoCheckKey(current) === key ? null : current);
+      setAutoChecks((current) => current.filter((item) => autoCheckKey(item) !== key));
     }
     detectionInflight.current.add(key);
     setChecking(key, true);
@@ -2276,8 +2285,12 @@ export default function App() {
               : "unknown";
           const next = { url, outcome, view, targets: targetReport } as const;
           // A pass never hides an unread problem of another link; a pass of the same link clears it.
-          setAutoCheck((current) => outcome === "passed" && current && current.outcome !== "passed" &&
-            autoCheckKey(current) !== key ? current : next);
+          // A problem joins the unread problems of other links instead of replacing them.
+          setAutoChecks((current) => {
+            const others = current.filter((item) => autoCheckKey(item) !== key);
+            if (outcome === "passed") return others.some((item) => item.outcome !== "passed") ? others : [next];
+            return [...others.filter((item) => item.outcome !== "passed"), next];
+          });
         } else if (!queuedAutomaticDetection.current.has(key)) setNotice("链接或平台地址已变化，请重新检测。");
       }
     } catch (e) {
@@ -2301,10 +2314,9 @@ export default function App() {
       }
     }
   }
-  function openAutoCheck() {
-    if (!autoCheck) return;
-    const { view, targets } = autoCheck;
-    setAutoCheck(null);
+  function openAutoCheck(item: (typeof autoChecks)[number]) {
+    const { view, targets } = item;
+    setAutoChecks((current) => current.filter((other) => other !== item));
     const link = stateRef.current.links.find((item) => item.domainId === view.domainId && item.slug === view.slug);
     if (!link || fingerprint(link) !== view.fingerprint) {
       setNotice("链接或平台地址已变化，请重新检测。");
@@ -2731,8 +2743,8 @@ export default function App() {
               <button onClick={closeDetection}>取消等待</button>
             </div>
           )}
-          {autoCheck && (
-            <div role="status" className={`alert ${autoCheck.outcome === "passed" ? "success" : "testing"}`}>
+          {autoChecks.map((autoCheck) => (
+            <div role="status" key={autoCheckKey(autoCheck)} className={`alert ${autoCheck.outcome === "passed" ? "success" : "testing"}`}>
               {autoCheck.outcome === "passed" ? <CheckCircle size={19} /> : <WarningCircle size={19} />}
               <span>
                 {autoCheck.outcome === "passed"
@@ -2742,15 +2754,15 @@ export default function App() {
                     : `已自动检测 ${autoCheck.url}：暂时没法确认能否正常打开，请查看结果。`}
               </span>
               {autoCheck.outcome !== "passed" && (
-                <button type="button" className="button secondary" onClick={openAutoCheck}>
+                <button type="button" className="button secondary" onClick={() => openAutoCheck(autoCheck)}>
                   查看结果
                 </button>
               )}
-              <button aria-label="关闭检测结果提示" onClick={() => setAutoCheck(null)}>
+              <button aria-label="关闭检测结果提示" onClick={() => setAutoChecks((current) => current.filter((item) => item !== autoCheck))}>
                 <X size={16} />
               </button>
             </div>
-          )}
+          ))}
           {clipboardToClear && (
             <div className="alert success">
               <span>令牌已导入。你可以清空剪贴板里的令牌。</span>
@@ -3849,6 +3861,9 @@ export default function App() {
             </>
           }
         >
+          {applySlow && (
+            <p className="modal-paragraph" aria-live="polite">还在等云端答复，有时要等一分钟左右，请稍候，不用重复点。</p>
+          )}
           <div className="plan-summary">
             <div className="plan-details">
               {planDetails.map((detail, i) => (

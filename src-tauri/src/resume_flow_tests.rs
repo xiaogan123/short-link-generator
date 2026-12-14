@@ -150,7 +150,7 @@ async fn removal_retry_keeps_the_domain_when_the_cloud_is_not_half_removed() {
         mount_half_removed(&server, links.clone(), routes).await;
         let error = backend.apply_remove_domain("domain1").await.unwrap_err();
         assert!(
-            error.contains("路由已变化") || error.contains("云端域名配置已丢失"),
+            error.contains("路由已变化") || error.contains("云端暂时读不到这个域名的配置"),
             "{links} {error}"
         );
         assert_eq!(backend.database_snapshot(), before);
@@ -1707,4 +1707,250 @@ async fn selftest_without_a_snapshot_says_which_of_the_two_cases_it_is() {
         backend.selftest_unavailable_message("domain1"),
         selftest_key_missing_message(true)
     );
+}
+
+// ---- An empty prefix config read right after a domain was added -----------
+
+const SHORT_PATH_FRESH: &str =
+    "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/l%3Aexample.com%3Afresh";
+
+/// Owned resources and route for `domain()`; `c:example.com` answers 404 for
+/// the first `empty_reads` reads and its value after that (`None`: always
+/// 404).
+async fn mount_fresh_domain(server: &MockServer, empty_reads: Option<u64>) {
+    mount_resource(server, include_str!("../../edge/worker.mjs")).await;
+    Mock::given(method("GET"))
+        .and(path(KEYS_PATH))
+        .and(query_param("prefix", "l:example.com:"))
+        .respond_with(ok(json!([])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(ROUTES_PATH))
+        .respond_with(ok(
+            json!([{"id":"route1","pattern":"example.com/go/*","script":"edge-one"}]),
+        ))
+        .mount(server)
+        .await;
+    match empty_reads {
+        Some(times) => {
+            Mock::given(method("GET"))
+                .and(path(CONFIG_PATH))
+                .respond_with(ResponseTemplate::new(404))
+                .up_to_n_times(times)
+                .with_priority(1)
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(CONFIG_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"prefix":"go"}"#))
+                .with_priority(2)
+                .mount(server)
+                .await;
+        }
+        None => {
+            Mock::given(method("GET"))
+                .and(path(CONFIG_PATH))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(server)
+                .await;
+        }
+    }
+}
+
+fn fresh_link_payload() -> Value {
+    json!({"kind":"save_link","domainId":"domain1","slug":"fresh",
+        "cnUrl":"https://example.org/cn","defaultUrl":"https://example.org/default"})
+}
+
+/// A link created a moment after its domain was added: the first reads of
+/// the prefix config still answer "no value", a later one has it. The save
+/// waits for it and goes through.
+#[tokio::test]
+async fn saving_a_link_waits_out_an_empty_config_read_of_a_fresh_domain() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    backend.persist().unwrap();
+    mount_fresh_domain(&server, Some(2)).await;
+    Mock::given(method("GET"))
+        .and(path(SHORT_PATH_FRESH))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(SHORT_PATH_FRESH))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let plan = backend.prepare_change(&fresh_link_payload()).unwrap();
+    backend
+        .dispatch("apply_plan", &json!({"planId": plan["id"]}))
+        .await
+        .unwrap();
+    assert!(backend.db.links.iter().any(|l| l.slug == "fresh"));
+    assert!(saved(&backend).links.iter().any(|l| l.slug == "fresh"));
+    assert!(backend.db.pending_operations.is_empty());
+    let requests = requests(&server).await;
+    assert_eq!(count(&requests, "GET", CONFIG_PATH), 3);
+    assert_eq!(count(&requests, "PUT", SHORT_PATH_FRESH), 1);
+}
+
+/// The config never shows up: after the wait the save stops before writing
+/// anything, and the text says it may still be syncing and what to do if it
+/// stays that way.
+#[tokio::test]
+async fn saving_a_link_reports_a_config_that_stays_missing_after_the_wait() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    backend.persist().unwrap();
+    let before = backend.database_snapshot();
+    mount_fresh_domain(&server, None).await;
+    let plan = backend.prepare_change(&fresh_link_payload()).unwrap();
+    let error = backend
+        .dispatch("apply_plan", &json!({"planId": plan["id"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(error, DOMAIN_CONFIG_LOST);
+    assert!(error.contains("如果是刚添加的域名，云端同步要一分钟左右"));
+    assert!(error.contains("「域名管理」对它点「移除域名」"));
+    assert_eq!(backend.database_snapshot(), before);
+    let requests = requests(&server).await;
+    assert!(count(&requests, "GET", CONFIG_PATH) >= 2);
+    assert!(writes(&requests).is_empty());
+}
+
+/// Deleting a link of a fresh domain waits the same way.
+#[tokio::test]
+async fn deleting_a_link_waits_out_an_empty_config_read_of_a_fresh_domain() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    let link = url_link("fresh", "https://example.org/a", "https://example.org/b");
+    backend.db.links.push(link.clone());
+    backend.persist().unwrap();
+    mount_fresh_domain(&server, Some(2)).await;
+    Mock::given(method("GET"))
+        .and(path(SHORT_PATH_FRESH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(kv_link(&link).to_string()))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(SHORT_PATH_FRESH))
+        .respond_with(ok(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    backend.apply_delete_link("domain1", "fresh").await.unwrap();
+    assert!(backend.db.links.is_empty());
+    assert!(saved(&backend).links.is_empty());
+    assert_eq!(count(&requests(&server).await, "GET", CONFIG_PATH), 3);
+}
+
+/// Removing a domain a moment after adding it must not take the empty read
+/// for an earlier removal that already deleted the config: that would drop
+/// the route and the local domain but leave the config in the cloud. It
+/// waits, sees the config and removes everything in the normal order.
+#[tokio::test]
+async fn removing_a_fresh_domain_waits_and_deletes_its_config_too() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    backend.persist().unwrap();
+    mount_fresh_domain(&server, Some(2)).await;
+    for target in [CONFIG_PATH, ROUTE_PATH] {
+        Mock::given(method("DELETE"))
+            .and(path(target))
+            .respond_with(ok(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    backend.apply_remove_domain("domain1").await.unwrap();
+    assert!(backend.db.domains.is_empty());
+    let requests = requests(&server).await;
+    assert_eq!(count(&requests, "DELETE", CONFIG_PATH), 1);
+    assert_eq!(count(&requests, "DELETE", ROUTE_PATH), 1);
+}
+
+/// With an unfinished removal of the host on record, an empty config is what
+/// that removal left: it is read once, not waited for. Without the record the
+/// read is repeated before the removal is finished the same way.
+#[tokio::test]
+async fn removal_with_its_record_does_not_wait_for_the_deleted_config() {
+    for record in [true, false] {
+        let (server, mut backend, _guard) = fixture().await;
+        half_removed_backend(&mut backend);
+        if !record {
+            backend.db.pending_operations.clear();
+            backend.persist().unwrap();
+        }
+        mount_half_removed(
+            &server,
+            json!([]),
+            json!([{"id":"route1","pattern":"example.com/go/*","script":"edge-one"}]),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(ROUTE_PATH))
+            .respond_with(ok(json!({"id":"route1"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend.apply_remove_domain("domain1").await.unwrap();
+        assert!(backend.db.domains.is_empty());
+        let reads = count(&requests(&server).await, "GET", CONFIG_PATH);
+        // One read in the ownership check, one in the half-removed check.
+        if record {
+            assert_eq!(reads, 2);
+        } else {
+            assert!(reads > 2, "{reads}");
+        }
+    }
+}
+
+/// Recovery right after a domain was added: an empty config read of a host
+/// this computer lists is read again before the host is skipped, so the new
+/// domain is not dropped from this computer.
+#[tokio::test]
+async fn recovery_keeps_a_fresh_domain_whose_config_read_empty_at_first() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    backend.persist().unwrap();
+    mount_recovery_without_pool(&server, false).await;
+    Mock::given(method("GET"))
+        .and(path(CONFIG_PATH))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    backend.recover_account("acct1").await.unwrap();
+    assert_eq!(backend.db.domains.len(), 1);
+    assert_eq!(backend.db.domains[0].host, "example.com");
+    assert_eq!(saved(&backend).domains.len(), 1);
+    assert!(count(&requests(&server).await, "GET", CONFIG_PATH) >= 3);
+    assert!(writes(&requests(&server).await).is_empty());
+}
+
+/// A removal that finds the config missing but cannot finish it as an
+/// interrupted removal (a link this computer does not know is still there)
+/// does not tell the user to click 「移除域名」 again and re-add the domain:
+/// it says nothing was changed and why.
+#[tokio::test]
+async fn removal_refused_over_a_missing_config_says_why_and_changes_nothing() {
+    let (server, mut backend, _guard) = fixture().await;
+    half_removed_backend(&mut backend);
+    backend.db.pending_operations.clear();
+    backend.persist().unwrap();
+    let before = backend.database_snapshot();
+    mount_half_removed(
+        &server,
+        json!([{"name":"l:example.com:short"},{"name":"l:example.com:other"}]),
+        json!([{"id":"route1","pattern":"example.com/go/*","script":"edge-one"}]),
+    )
+    .await;
+    let error = backend.apply_remove_domain("domain1").await.unwrap_err();
+    assert_eq!(error, REMOVAL_CONFIG_UNREADABLE);
+    assert!(!error.contains("再重新添加"), "{error}");
+    assert_eq!(backend.database_snapshot(), before);
+    assert!(writes(&requests(&server).await).is_empty());
 }

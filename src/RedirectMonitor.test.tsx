@@ -7,7 +7,7 @@ afterEach(cleanup);
 const record=(phase:VisibleMonitorRecord['phase'],stale=false):VisibleMonitorRecord=>({identity:'one',phase,stale,checkedAt:'2026-10-17T00:00:00Z',message:'示例',dnsMode:'system',failures:0,unresolvedAlert:false});
 
 it('labels confirmed, pending, unknown and expired results without reusing manual detection wording',()=>{
-  expect(monitorDisplay(record('healthy')).label).toBe('首跳符合预期');
+  expect(monitorDisplay(record('healthy')).label).toBe('跳转和目标地址正常');
   expect(monitorDisplay(record('pending')).label).toBe('待复查');
   expect(monitorDisplay(record('alert')).label).toBe('短链接跳转异常');
   expect(monitorDisplay({...record('alert'),part:'redirect'}).label).toBe('短链接跳转异常');
@@ -66,13 +66,18 @@ it('shows an explicit healthy result only when verified, with separate attention
   const props={enabled:true,active:false,online:true,progress:{done:2,total:2},lastCompletion:'2026-10-17T00:00:00Z',onEnabled:vi.fn(),onRun:vi.fn(),disabled:false,totalLinks:2,summary:{alert:0,unresolved:0,attention:0}};
   const {rerender}=render(<RedirectMonitor {...props}/>);
   expect(screen.getByText('巡检结果：尚未完成有效巡检')).toBeTruthy();
-  expect(screen.queryByText('上次巡检：全部首跳符合预期')).toBeNull();
+  expect(screen.queryByText('上次巡检：全部正常')).toBeNull();
   rerender(<RedirectMonitor {...props} resultStatus="healthy"/>);
-  expect(screen.getByText('上次巡检：全部首跳符合预期').classList.contains('healthy')).toBe(true);
+  expect(screen.getByText('上次巡检：全部正常').classList.contains('healthy')).toBe(true);
   expect(screen.getByText(/上次整轮完成/)).toBeTruthy();
   rerender(<RedirectMonitor {...props} resultStatus="attention" summary={{alert:0,unresolved:1,attention:1}}/>);
   expect(screen.getByText('上次巡检：2 条链接需关注')).toBeTruthy();
-  expect(screen.queryByText('上次巡检：全部首跳符合预期')).toBeNull();
+  expect(screen.queryByText('上次巡检：全部正常')).toBeNull();
+  // A confirmed failure is named as one, not folded into 需关注.
+  rerender(<RedirectMonitor {...props} resultStatus="attention" summary={{alert:2,unresolved:0,attention:1}}/>);
+  expect(screen.getByText('上次巡检：2 条短链接现在有问题，另有 1 条需关注')).toBeTruthy();
+  rerender(<RedirectMonitor {...props} resultStatus="attention" summary={{alert:1,unresolved:0,attention:0}}/>);
+  expect(screen.getByText('上次巡检：1 条短链接现在有问题')).toBeTruthy();
   rerender(<RedirectMonitor {...props} resultStatus="stale"/>);
   expect(screen.getByText('上次巡检结果已过期，等待重新检查')).toBeTruthy();
 });
@@ -81,10 +86,10 @@ it('hides previous result claims while checking, disabled, loading or empty',()=
   const props={enabled:true,active:false,online:true,progress:{done:1,total:2},lastCompletion:'2026-10-17T00:00:00Z',onEnabled:vi.fn(),onRun:vi.fn(),disabled:false,totalLinks:2,resultStatus:'healthy' as const};
   const {rerender}=render(<RedirectMonitor {...props} active/>);
   expect(screen.getByRole('status').textContent).toBe('正在巡检 1/2');
-  expect(screen.queryByText('上次巡检：全部首跳符合预期')).toBeNull();
+  expect(screen.queryByText('上次巡检：全部正常')).toBeNull();
   for(const override of [{enabled:false},{ready:false},{totalLinks:0}]){
     rerender(<RedirectMonitor {...props} {...override}/>);
-    expect(screen.queryByText('上次巡检：全部首跳符合预期')).toBeNull();
+    expect(screen.queryByText('上次巡检：全部正常')).toBeNull();
   }
 });
 
@@ -93,7 +98,7 @@ it('says per link and per round what this app start has not checked yet',()=>{
   const props={enabled:true,active:false,online:true,progress:{done:0,total:2},onEnabled:vi.fn(),onRun:vi.fn(),disabled:false,totalLinks:2};
   const {rerender}=render(<RedirectMonitor {...props} lastCompletion="2026-10-16T12:00:00Z" previousRunAt="2026-10-16T12:00:00Z" resultStatus="healthy"/>);
   expect(screen.getByText(/^上一轮（.+）全部符合预期，本次打开后还没重新检查$/)).toBeTruthy();
-  expect(screen.queryByText('上次巡检：全部首跳符合预期')).toBeNull();
+  expect(screen.queryByText('上次巡检：全部正常')).toBeNull();
   rerender(<RedirectMonitor {...props} lastCompletion="2026-10-16T12:00:00Z" previousRunAt="2026-10-16T12:00:00Z" resultStatus="stale"/>);
   expect(screen.getByText(/^上一轮（.+）的结果已过期，等待重新检查$/)).toBeTruthy();
   rerender(<RedirectMonitor {...props} lastCompletion={null}/>);

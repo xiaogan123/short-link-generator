@@ -23,6 +23,7 @@ const mock=vi.hoisted(()=>({
   targetsVirtual:false,
   noDomains:false,
   accountPatch:{} as Record<string,unknown>,
+  applyGate:null as null|Promise<void>,
 }));
 const clipboard=vi.hoisted(()=>({writeText:vi.fn(async()=>{}),readText:vi.fn(async()=>'')}));
 vi.mock('@tauri-apps/plugin-opener',()=>({openUrl:vi.fn(async()=>{})}));
@@ -55,6 +56,7 @@ vi.mock('./bridge',()=>({preview:false,errorMessage:(e:unknown)=>e instanceof Er
       :plan('保存短链接');
   }
   if(action==='apply_plan'){
+    if(mock.applyGate)await mock.applyGate;
     if(mock.applyError){const text=mock.applyError;mock.applyError='';throw new Error(text);}
     const last=[...mock.calls].reverse().find(call=>call.action==='prepare_change');
     if(last?.payload.kind==='dismiss_pending_operation')mock.pending=mock.pending.filter(entry=>entry!==last.payload.entry);
@@ -73,7 +75,7 @@ vi.mock('./bridge',()=>({preview:false,errorMessage:(e:unknown)=>e instanceof Er
   }
   if(action==='check_link_redirect'){
     if(mock.redirectGate)return new Promise(()=>{});
-    return {status:mock.redirectStatus,message:mock.redirectStatus==='passed'?'首跳符合预期':'暂时无法确认',checkedAt:new Date().toISOString(),dnsMode:'system'};
+    return {status:mock.redirectStatus,message:mock.redirectStatus==='passed'?'跳转和目标地址正常':'暂时无法确认',checkedAt:new Date().toISOString(),dnsMode:'system'};
   }
   if(action==='prepare_domain'){
     if(mock.domainBusy>0){mock.domainBusy--;throw new Error(mock.domainBusyText);}
@@ -89,7 +91,7 @@ vi.mock('./bridge',()=>({preview:false,errorMessage:(e:unknown)=>e instanceof Er
 
 beforeEach(()=>{
   vi.spyOn(HTMLElement.prototype,'getClientRects').mockImplementation(function(this:HTMLElement){return (this.hidden||getComputedStyle(this).display==='none'?[]:[new DOMRect(12,12,120,32)]) as unknown as DOMRectList;});
-  Object.assign(mock,{calls:[],accounts:true,pending:[],extraLink:false,routeStatus:'passed',routeGate:null,redirectGate:false,prepareError:'',domainBusy:0,domainBusyText:'上一个操作还没结束，请稍等几秒再试。',redirectStatus:'passed',domainPlan:false,applyError:'',noLinks:false,monitorError:'',targetsVirtual:false,noDomains:false,accountPatch:{}});
+  Object.assign(mock,{calls:[],accounts:true,pending:[],extraLink:false,routeStatus:'passed',routeGate:null,redirectGate:false,prepareError:'',domainBusy:0,domainBusyText:'上一个操作还没结束，请稍等几秒再试。',redirectStatus:'passed',domainPlan:false,applyError:'',noLinks:false,monitorError:'',targetsVirtual:false,noDomains:false,accountPatch:{},applyGate:null});
   localStorage.clear();
 });
 afterEach(()=>{cleanup();vi.restoreAllMocks();vi.clearAllMocks();clipboard.writeText.mockReset();clipboard.writeText.mockResolvedValue(undefined);});
@@ -521,6 +523,54 @@ it('keeps an unread problem notice when a later quiet check of another link pass
   expect(screen.getByText(/已自动检测 https:\/\/go\.example\.com\/r\/fresh：有问题/)).toBeTruthy();
   expect(screen.queryByText(/已自动检测 https:\/\/links\.example\.com/)).toBeNull();
   expect(screen.getByRole('button',{name:'查看结果'})).toBeTruthy();
+});
+
+it('keeps the problem notices of two links side by side, each closed on its own',async()=>{
+  mock.routeStatus='failed';
+  await saveNewLink();
+  expect(await screen.findByText(/已自动检测 https:\/\/go\.example\.com\/r\/fresh：有问题/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button',{name:'编辑 other'}));
+  const editor=screen.getByRole('dialog',{name:'编辑短链接'});
+  fireEvent.change(within(editor).getByPlaceholderText('https://example.com/zh'),{target:{value:'https://example.com/changed'}});
+  fireEvent.click(within(editor).getByRole('button',{name:'下一步，核对内容'}));
+  fireEvent.click(within(await screen.findByRole('dialog',{name:'保存短链接'})).getByRole('button',{name:'确认并执行'}));
+  expect(await screen.findByText(/已自动检测 https:\/\/links\.example\.com\/s\/other：有问题/)).toBeTruthy();
+  // The first problem is still there, with its own buttons.
+  const fresh=screen.getByText(/已自动检测 https:\/\/go\.example\.com\/r\/fresh：有问题/).closest('.alert') as HTMLElement;
+  expect(screen.getAllByRole('button',{name:'查看结果'})).toHaveLength(2);
+  fireEvent.click(within(fresh).getByRole('button',{name:'关闭检测结果提示'}));
+  expect(screen.queryByText(/已自动检测 https:\/\/go\.example\.com\/r\/fresh/)).toBeNull();
+  // The other one opens its own result.
+  fireEvent.click(screen.getByRole('button',{name:'查看结果'}));
+  expect(await screen.findByRole('dialog',{name:'链接检测'})).toBeTruthy();
+  expect(screen.queryByText(/已自动检测/)).toBeNull();
+});
+
+it('says the cloud may take a minute when a confirmation waits long',async()=>{
+  vi.useFakeTimers({shouldAdvanceTime:true});
+  try {
+    let release=()=>{};
+    mock.applyGate=new Promise<void>(resolve=>{release=resolve;});
+    render(<App/>);
+    await screen.findByText('/manual');
+    fireEvent.click(screen.getByRole('button',{name:'新建链接'}));
+    const editor=screen.getByRole('dialog',{name:'创建短链接'});
+    fireEvent.change(within(editor).getByPlaceholderText('例如 welcome'),{target:{value:'fresh'}});
+    fireEvent.change(within(editor).getByPlaceholderText('https://example.com/zh'),{target:{value:'https://example.com/fresh'}});
+    fireEvent.change(within(editor).getByPlaceholderText('https://example.com/en'),{target:{value:'https://example.org/fresh'}});
+    fireEvent.click(within(editor).getByRole('button',{name:'下一步，核对内容'}));
+    const review=await screen.findByRole('dialog',{name:'保存短链接'});
+    fireEvent.click(within(review).getByRole('button',{name:'确认并执行'}));
+    expect(within(review).getByRole('button',{name:'正在提交…'})).toBeTruthy();
+    expect(within(review).queryByText(/有时要等一分钟左右/)).toBeNull();
+    await act(async()=>{vi.advanceTimersByTime(8000);});
+    expect(within(review).getByText('还在等云端答复，有时要等一分钟左右，请稍候，不用重复点。')).toBeTruthy();
+    await act(async()=>release());
+    await waitFor(()=>expect(screen.queryByRole('dialog',{name:'保存短链接'})).toBeNull());
+    expect(screen.queryByText(/有时要等一分钟左右/)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('runs the quiet check after an older request for the same link finishes, without a stray notice',async()=>{

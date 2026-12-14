@@ -49,6 +49,6 @@ it('keeps the regular one-minute confirmation in the preview without the alert e
   expect(within(dialog).getByRole('button',{name:'查看需关注'})).toBeTruthy();
   // The preview's passing reports carry the new fields and still count as valid.
   fireEvent.click(within(dialog).getByRole('button',{name:'知道了'}));
-  expect(within(screen.getByRole('row',{name:'https://go.example.com/r/welcome'})).getByText('首跳符合预期')).toBeTruthy();
+  expect(within(screen.getByRole('row',{name:'https://go.example.com/r/welcome'})).getByText('跳转和目标地址正常')).toBeTruthy();
   expect(windowApi.getCurrentWindow).not.toHaveBeenCalled();
 });
