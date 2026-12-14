@@ -55,7 +55,8 @@ import type {
   UpdateStatus,
 } from "./types";
 import "./styles.css";
-import Dialog from "./Dialog";
+import Dialog, { useOpenDialogCount } from "./Dialog";
+import MonitorAlertDialog, { useMonitorAlertPopup } from "./MonitorAlert";
 import LinkEditor, { type LinkDraft } from "./LinkEditor";
 import { FieldError, fieldProps, focusFirstError, type FieldErrors } from "./FormFeedback";
 import Pools from "./Pools";
@@ -140,8 +141,8 @@ const expiredDomainPlanMessage = "计划已过期，请重新检查当前状态�
 function isCurrentPlan(plan: Plan | null | undefined) {
   return Boolean(plan && Number.isFinite(Date.parse(plan.expiresAt)) && Date.parse(plan.expiresAt) > Date.now());
 }
-function targetSourceLabel(dnsMode?: TargetReport["dnsMode"]) {
-  return preview ? "本地预览 · 未探测" : dnsMode === "public" ? "本机网络 · 公共 DNS" : "本机网络";
+function targetSourceLabel(dnsMode?: TargetReport["checks"][number]["dnsMode"]) {
+  return preview ? "本地预览 · 未探测" : dnsMode === "public" ? "本机网络 · 公共 DNS" : dnsMode === "mainland" ? "本机网络 · 大陆公共 DNS" : "本机网络";
 }
 function domainCheckLevel(check: DomainPreparation["checks"][number]) {
   return check.level || (check.ok ? "pass" : "error");
@@ -415,6 +416,13 @@ export default function App() {
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const updates = useUpdateCheck(!loading && !loadFailed && !!state.appVersion && !busy && !updateStatus && !installedUpdate);
   const redirectMonitor = useRedirectMonitor({state,ready:!loading && !loadFailed,paused:busy || updates.checking || !!updateStatus});
+  // The alert window waits for any other window or running operation.
+  const openDialogs = useOpenDialogCount();
+  const monitorAlert = useMonitorAlertPopup({alerts:redirectMonitor.alerts,alertKeys:redirectMonitor.alertKeys,blocked:openDialogs > 0 || busy});
+  const monitorBanner = monitorBannerText({...redirectMonitor.summary,alertTarget:redirectMonitor.alerts.filter(alert => alert.record.part === "target").length});
+  function openAttentionList() {
+    setPage('links');setAttentionOnly(true);setSearch('');setFilter('all');setAttentionViewRequest(value => value + 1);
+  }
   const [manageAccount, setManageAccount] = useState<Account | null>(null);
   const [protectionRead, setProtectionRead] = useState<{accountId:string;loading?:boolean;status?:import('./types').ClickProtection;error?:string} | null>(null);
   const protectionReadSequence = useRef(0);
@@ -2593,7 +2601,7 @@ export default function App() {
           </div>
         </div>
         <div className="content">
-          {redirectMonitor.enabled && monitorBannerText(redirectMonitor.summary) && <section className="update-banner redirect-monitor-banner" aria-label="自动巡检提醒" role="status"><WarningCircle size={22} weight="fill" aria-hidden="true"/><div><strong>{monitorBannerText(redirectMonitor.summary)}</strong><p>打开短链接列表查看每条链接的首跳结果。</p></div><button type="button" className="button secondary" onClick={() => {setPage('links');setAttentionOnly(true);setSearch('');setFilter('all');setAttentionViewRequest(value => value + 1);}}>查看需关注</button></section>}
+          {redirectMonitor.enabled && monitorBanner && <section className="update-banner redirect-monitor-banner" aria-label="自动巡检提醒" role="status"><WarningCircle size={22} weight="fill" aria-hidden="true"/><div><strong>{monitorBanner}</strong><p>打开短链接列表查看每条链接的巡检结果。</p></div><button type="button" className="button secondary" onClick={openAttentionList}>查看需关注</button></section>}
           {updates.available && dismissedUpdate !== updates.available.version && (
             <section className="update-banner" aria-label="新版本提醒">
               <WarningCircle size={22} weight="fill" aria-hidden="true" />
@@ -4516,6 +4524,23 @@ export default function App() {
             </small>
           </div>
         </Dialog>
+      )}
+      {monitorAlert.shown && (
+        <MonitorAlertDialog
+          alerts={monitorAlert.shown}
+          onClose={monitorAlert.close}
+          onOpenPools={() => {
+            monitorAlert.close();
+            setPage("pools");
+            setSidebarOpen(false);
+            setError("");
+            setMigrationAccountId(null);
+          }}
+          onShowAttention={() => {
+            monitorAlert.close();
+            openAttentionList();
+          }}
+        />
       )}
       {updateOpen && (
         <Dialog

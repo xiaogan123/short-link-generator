@@ -6,15 +6,18 @@ export function monitorDisplay(record:VisibleMonitorRecord|null) {
   if (!record) return {label:'本次打开后还没检查',tone:'slate' as const};
   if (record.stale) return {label:record.unresolvedAlert ? '异常待确认恢复 · 已过期' : '结果已过期',tone:'amber' as const};
   if (record.phase === 'healthy') return {label:'首跳符合预期',tone:'green' as const};
-  if (record.phase === 'alert') return {label:'首跳异常',tone:'red' as const};
+  if (record.phase === 'alert') return {label:record.part === 'target' ? '目标地址打不开' : '短链接跳转异常',tone:'red' as const};
   if (record.phase === 'pending') return {label:'待复查',tone:'amber' as const};
   if (record.unresolvedAlert) return {label:'异常待确认恢复',tone:'amber' as const};
   return {label:'需关注',tone:'amber' as const};
 }
 
 export function monitorBannerText(summary:MonitorSummary):string {
+  const alertText = summary.alert > 0 && summary.alertTarget === summary.alert ? `${summary.alert} 条短链接的目标地址打不开`
+    : summary.alert > 0 && !summary.alertTarget ? `${summary.alert} 条短链接跳转异常`
+      : summary.alert > 0 ? `${summary.alert} 条短链接打不开或跳转异常` : '';
   const parts = [
-    summary.alert > 0 ? `${summary.alert} 条首跳异常` : '',
+    alertText,
     summary.unresolved > 0 ? `${summary.unresolved} 条异常待确认恢复` : '',
     summary.attention > 0 ? `${summary.attention} 条需关注` : '',
   ].filter(Boolean);
@@ -65,7 +68,7 @@ export default function RedirectMonitor({enabled,active,online,progress,lastComp
     : `${runKind === 'changed' ? '正在检查新增或修改的链接' : '正在巡检'} ${progress.done}/${progress.total}`;
   return <section className="redirect-monitor panel" aria-label="自动巡检">
     <div className="redirect-monitor-main">
-      <div className="redirect-monitor-title"><WarningCircle size={18} aria-hidden="true"/><div><h2>自动巡检{attention > 0 && <span className="redirect-monitor-count">{attention} 条需关注</span>}</h2><p>每 48 小时巡检一次；新增或修改的链接会补查。仅在应用打开且联网时执行，关闭期间到期的巡检会在下次打开后补查。</p></div></div>
+      <div className="redirect-monitor-title"><WarningCircle size={18} aria-hidden="true"/><div><h2>自动巡检{attention > 0 && <span className="redirect-monitor-count">{attention} 条需关注</span>}</h2><p>每 12 小时巡检一次；新增或修改的链接会补查。仅在应用打开且联网时执行，关闭期间到期的巡检会在下次打开后补查。</p></div></div>
       <div className="redirect-monitor-actions">
         <label className="redirect-monitor-switch"><input type="checkbox" checked={enabled} onChange={event=>onEnabled(event.target.checked)}/><span>{enabled?'已开启':'未开启'}</span></label>
         <button type="button" className="button secondary" onClick={onRun} disabled={!enabled || active || disabled || !ready || !online || totalLinks === 0}><ArrowClockwise size={15} aria-hidden="true"/>立即巡检</button>
@@ -74,6 +77,6 @@ export default function RedirectMonitor({enabled,active,online,progress,lastComp
     {enabled && ready && !active && (totalLinks ?? 0) > 0 && <p className={`redirect-monitor-result ${resultStatus}`} aria-live="polite">{resultStatus === 'healthy' ? <CheckCircle size={16} weight="fill" aria-hidden="true"/> : <WarningCircle size={16} aria-hidden="true"/>}{resultText}</p>}
     <div className="redirect-monitor-meta"><span role={enabled ? "status" : undefined}>{active ? activity : waiting}</span><span>{lastCompletion ? `上次整轮完成：${formatDate(lastCompletion)}` : '本次打开后还没跑完一整轮'}</span>{enabled && nextCheckAt && <span>下次预计：{formatDate(nextCheckAt)}{(!online || disabled || !ready) && ' · 条件恢复后执行'}</span>}</div>
     {active && runKind !== 'confirm' && progress.total > 0 && <progress className="redirect-monitor-progress" aria-label="本次巡检进度" value={progress.done} max={progress.total}/>}
-    <p className="redirect-monitor-note">仅检查本机网络看到的首跳及预期地址；不代表大陆网络或目标网站可达。巡检会产生正常的短链接请求，巡检请求不计入点击统计。</p>
+    <p className="redirect-monitor-note">巡检会查两件事：短链接是不是跳到了你设置的地址，大陆访问地址和官网链接还能不能打开。只在个别地区或个别运营商打不开的情况，这台电脑看不到。官网在大陆网络里常常连不上，只是连不上不算问题。巡检请求不计入点击统计。</p>
   </section>;
 }

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { dispatch, preview } from './bridge';
-import type { Domain, Link, Pool, RedirectCheck, State } from './types';
+import type { DnsMode, Domain, Link, Pool, RedirectCheck, RedirectTargetCheck, State } from './types';
 
-export const MONITOR_INTERVAL_MS = 48 * 60 * 60_000;
+export const MONITOR_INTERVAL_MS = 12 * 60 * 60_000;
 export const CONFIRM_DELAY_MS = 60_000;
+/** The local preview's alert example (?preview=1&alertPreview=1) confirms after a few seconds, so its window can be seen without waiting. */
+export const PREVIEW_CONFIRM_DELAY_MS = 5_000;
+const confirmDelay = preview && new URLSearchParams(window.location.search).get('alertPreview') === '1' ? PREVIEW_CONFIRM_DELAY_MS : CONFIRM_DELAY_MS;
 export const STALE_AFTER_MS = MONITOR_INTERVAL_MS + 5 * 60_000;
 const SPACING_MS = 250;
 /** Waits after a "backend busy" reply: 1, 3, then every 10 minutes. */
@@ -12,9 +15,15 @@ const preferenceKey = preview ? 'redirect-monitor-preview-enabled' : 'redirect-m
 const completionKey = `${preferenceKey}-completed-at`;
 
 type Phase = 'healthy' | 'pending' | 'alert' | 'attention';
-export type MonitorRecord = { identity:string; phase:Phase; checkedAt:string; message:string; dnsMode:'system'|'public'; failures:number; unresolvedAlert:boolean };
+/** A failed target address of one link: what the alert window groups by. */
+export type MonitorIssue = Pick<RedirectTargetCheck,'role'|'label'|'host'|'reason'>;
+export type MonitorRecord = { identity:string; phase:Phase; checkedAt:string; message:string; dnsMode:DnsMode; failures:number; unresolvedAlert:boolean;
+  /** Where the latest problem is: the short link's own redirect or a target address. */
+  part?:'redirect'|'target'|null; reason?:string; poolId?:string|null; poolName?:string|null; issues?:MonitorIssue[] };
+export type MonitorAlert = {key:string;link:Link;domain?:Domain;record:MonitorRecord};
 export type VisibleMonitorRecord = MonitorRecord & { stale:boolean };
-export type MonitorSummary = {alert:number;unresolved:number;attention:number};
+/** `alertTarget` (set by the caller from `alerts`): how many `alert` links failed at a target address rather than at their own redirect. */
+export type MonitorSummary = {alert:number;unresolved:number;attention:number;alertTarget?:number};
 export type MonitorResultStatus = 'healthy' | 'attention' | 'stale' | 'unverified';
 type CheckFn = (domainId:string, slug:string) => Promise<RedirectCheck>;
 type Options = {state:State; paused:boolean; ready:boolean; check?:CheckFn};
@@ -58,12 +67,22 @@ function writeCompletion(value:string|null) {
     else window.localStorage.setItem(completionKey,value);
   } catch { /* Scheduling still works for this session. */ }
 }
+const dnsModes:unknown[] = ['system','public','mainland'];
+const statuses:unknown[] = ['passed','failed','unknown'];
+const optionalText = (value:unknown) => value === undefined || value === null || typeof value === 'string';
+function validTarget(value:unknown):value is RedirectTargetCheck {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Partial<RedirectTargetCheck>;
+  return (item.role === 'mainland' || item.role === 'official') && statuses.includes(item.status) && dnsModes.includes(item.dnsMode) &&
+    typeof item.label === 'string' && typeof item.host === 'string' && typeof item.reason === 'string' && typeof item.message === 'string';
+}
 function validReport(value:unknown):value is RedirectCheck {
   if (!value || typeof value !== 'object') return false;
   const item = value as Partial<RedirectCheck>;
-  return (item.status === 'passed' || item.status === 'failed' || item.status === 'unknown') &&
+  return statuses.includes(item.status) &&
     typeof item.message === 'string' && typeof item.checkedAt === 'string' && Number.isFinite(Date.parse(item.checkedAt)) &&
-    (item.dnsMode === 'system' || item.dnsMode === 'public');
+    dnsModes.includes(item.dnsMode) && (item.part === undefined || item.part === null || item.part === 'redirect' || item.part === 'target') &&
+    (item.targets === undefined || (Array.isArray(item.targets) && item.targets.every(validTarget))) && optionalText(item.poolId) && optionalText(item.poolName);
 }
 const defaultCheck:CheckFn = (domainId,slug) => dispatch<RedirectCheck>('check_link_redirect',{domainId,slug});
 
@@ -142,11 +161,11 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
     confirmations.current.delete(key);
   };
   const confirmLater = (key:string,identity:string) => {
-    confirmations.current.set(key,{identity,due:sampleClock().elapsed + CONFIRM_DELAY_MS});
+    confirmations.current.set(key,{identity,due:sampleClock().elapsed + confirmDelay});
     confirmationTimers.current.set(key,window.setTimeout(() => {
       confirmationTimers.current.delete(key);
       void drainRef.current();
-    },CONFIRM_DELAY_MS));
+    },confirmDelay));
   };
 
   const backingOff = () => busyUntil.current > sampleClock().elapsed;
@@ -206,7 +225,10 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
       phase = failures === 2 ? 'alert' : 'pending';
       unresolvedAlert = phase === 'alert';
     }
-    save(key,{identity:expectedIdentity,phase,checkedAt:result.checkedAt,message:result.message,dnsMode:result.dnsMode,failures,unresolvedAlert});
+    const issues = result.status === 'failed' && result.part === 'target'
+      ? (result.targets || []).filter(item => item.status === 'failed').map(({role,label,host,reason}) => ({role,label,host,reason})) : [];
+    save(key,{identity:expectedIdentity,phase,checkedAt:result.checkedAt,message:result.message,dnsMode:result.dnsMode,failures,unresolvedAlert,
+      part:result.part ?? null,reason:result.reason,poolId:result.poolId ?? null,poolName:result.poolName ?? null,issues});
     clearConfirmation(key);
     if (phase === 'pending') confirmLater(key,expectedIdentity);
     return result.status === 'passed';
@@ -285,7 +307,7 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
         const completedAt = new Date().toISOString();
         setLastCompletion(completedAt);
         // A continued round holds results from before the stop. Count the next
-        // 48 hours from its start so they are rechecked before they expire.
+        // interval from its start so they are rechecked before they expire.
         dueAt.current = (roundResumed.current ? roundStartedAt.current : sampleClock().elapsed) + MONITOR_INTERVAL_MS;
         const allHealthy = roundAllPassed.current && confirmations.current.size === 0 && changed.current.size === 0 && [...indexRef.current].every(([key,item]) => {
           const record = recordsRef.current[key];
@@ -405,6 +427,22 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
     }
     return sum;
   },[records,indexed,enabled,clockView]);
+  // Confirmed failures (shown by the alert window) and every link whose
+  // failure has not yet been followed by a pass.
+  const {alerts,alertKeys} = useMemo(() => {
+    const alerts:MonitorAlert[] = [];
+    const alertKeys = new Set<string>();
+    if (!enabled) return {alerts,alertKeys};
+    for (const [key,record] of Object.entries(records)) {
+      const entry = indexed.get(key);
+      if (!entry || record.identity !== entry.identity || !record.unresolvedAlert) continue;
+      alertKeys.add(key);
+      const time = recordTimes.current.get(key);
+      const stale = Date.parse(record.checkedAt) > clockView.wall || !time || time.age + Math.max(0,clockView.elapsed - time.at) > STALE_AFTER_MS;
+      if (record.phase === 'alert' && !stale) alerts.push({key,link:entry.link,domain:entry.domain,record});
+    }
+    return {alerts,alertKeys};
+  },[records,indexed,enabled,clockView]);
   const scopePending = previousScope.current !== null && (previousScope.current.size !== indexed.size ||
     [...indexed].some(([key,item]) => previousScope.current?.get(key)?.identity !== item.identity));
   let resultStatus:MonitorResultStatus = 'unverified';
@@ -423,5 +461,5 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
   const waitingForBackend = enabled && busyUntil.current > clockView.elapsed;
   const nextDue = Math.max(busyUntil.current,Math.min(changed.current.size ? clockView.elapsed : Infinity,dueAt.current,...[...confirmations.current.values()].map(item => item.due)));
   const nextCheckAt = enabled && indexed.size > 0 ? new Date(clockView.wall + Math.max(0,nextDue - clockView.elapsed)).toISOString() : null;
-  return {enabled,setEnabled,runNow,active,runKind,progress,lastCompletion,nextCheckAt,getRecord,summary,resultStatus,previousRunAt,waitingForBackend,online:isOnline(),ready,pendingChanges:changed.current.size,totalLinks:indexed.size};
+  return {enabled,setEnabled,runNow,active,runKind,progress,lastCompletion,nextCheckAt,getRecord,summary,alerts,alertKeys,resultStatus,previousRunAt,waitingForBackend,online:isOnline(),ready,pendingChanges:changed.current.size,totalLinks:indexed.size};
 }

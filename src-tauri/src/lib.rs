@@ -8053,7 +8053,7 @@ async fn run_region_test(
                 local_check::DnsMode::System => {
                     snapshot.cloud.probe(&snapshot.url, Some(header)).await
                 }
-                local_check::DnsMode::Public => {
+                local_check::DnsMode::Public | local_check::DnsMode::Mainland => {
                     snapshot
                         .cloud
                         .probe_with_mode(&snapshot.url, Some(header), dns_mode)
@@ -8238,6 +8238,11 @@ fn chosen_cn_target(
         .transpose()
 }
 
+/// The labels `target_snapshot` gives mainland targets.
+fn is_mainland_target_label(label: &str) -> bool {
+    label.starts_with("大陆访问地址")
+}
+
 fn requested_dns_mode(payload: &Value) -> Result<local_check::DnsMode, String> {
     match payload.get("dnsMode") {
         None => Ok(local_check::DnsMode::System),
@@ -8301,14 +8306,12 @@ async fn dispatch(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut stream = futures_util::stream::iter(targets.iter().cloned().enumerate().map(
             |(index, (label, url))| async move {
-                let result = tokio::time::timeout(Duration::from_secs(15), async {
-                    match mode {
-                        local_check::DnsMode::System => local_check::check(&label, &url).await,
-                        local_check::DnsMode::Public => {
-                            local_check::check_with_mode(&label, &url, mode).await
-                        }
-                    }
-                })
+                // 大陆访问地址 are first resolved as in mainland China.
+                let mainland = is_mainland_target_label(&label);
+                let result = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    local_check::check_target(&label, &url, mode, mainland),
+                )
                 .await
                 .unwrap_or_else(|_| local_check::timeout_result_with_mode(&label, &url, mode));
                 (index, result)
@@ -8342,7 +8345,9 @@ async fn dispatch(
         return match snapshot {
             Some(snapshot) => match mode {
                 local_check::DnsMode::System => run_selftest(snapshot).await,
-                local_check::DnsMode::Public => run_selftest_with_mode(snapshot, mode).await,
+                local_check::DnsMode::Public | local_check::DnsMode::Mainland => {
+                    run_selftest_with_mode(snapshot, mode).await
+                }
             },
             None => Ok(json!({"status":"key_missing","message":key_missing,"checks":[] })),
         };
@@ -10814,6 +10819,7 @@ mod tests {
             "invalid_url",
             "public_dns_invalid_response",
             "public_dns_response_too_large",
+            "public_dns_no_such_domain",
             "dns_no_answer",
             "client_initialization",
         ] {
@@ -14744,5 +14750,23 @@ mod tests {
         assert_eq!(serde_json::to_value(&backend.db).unwrap(), before);
         assert!(mock_key_reads().lock().unwrap().is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
+        // 检测 resolves exactly the mainland entries the mainland way.
+        assert_eq!(
+            targets
+                .iter()
+                .map(|(label, _)| is_mainland_target_label(label))
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        backend.db.links[0].pool_id = None;
+        backend.db.links[0].code = None;
+        let manual = backend.target_snapshot("domain1", "short").unwrap();
+        assert_eq!(
+            manual
+                .iter()
+                .map(|(label, _)| is_mainland_target_label(label))
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
     }
 }

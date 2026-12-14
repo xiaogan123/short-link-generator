@@ -18,7 +18,11 @@ export type UpdateProgress = {phase:'checking'|'downloading'|'verifying'|'instal
 export type UpdateCancellation = {status:'cancel_requested';message:string};
 export type UpdateStatus = { status: 'unavailable' | 'up_to_date' | 'available' | 'installed'; currentVersion?: string; version?: string; notes?: string };
 export type Action = 'get_state' | 'token_template' | 'import_token' | 'rename_account' | 'remove_account' | 'refresh_accounts' | 'refresh_domains' | 'prepare_domain' | 'prepare_domain_dns' | 'prepare_change' | 'apply_plan' | 'selftest_link' | 'export_config' | 'import_config' | 'check_update' | 'install_update' | 'cancel_update' | 'prepare_monitor' | 'disable_monitor' | 'resume_monitor' | 'check_link_targets' | 'check_pool_health' | 'get_link_stats' | 'get_stats_center' | 'get_click_protection' | 'check_link_redirect';
-export type RedirectCheck = {status:'passed'|'failed'|'unknown';message:string;reason?:string;checkedAt:string;dnsMode:'system'|'public'};
+export type DnsMode = 'system'|'public'|'mainland';
+/** One target address checked by the automatic patrol. Only the host is reported, never the full address. */
+export type RedirectTargetCheck = {role:'mainland'|'official';label:string;host:string;status:'passed'|'failed'|'unknown';reason:string;message:string;dnsMode:DnsMode};
+/** `part` says where a problem is: the short link's own redirect, or one of its target addresses. */
+export type RedirectCheck = {status:'passed'|'failed'|'unknown';message:string;reason?:string;checkedAt:string;dnsMode:DnsMode;part?:'redirect'|'target'|null;targets?:RedirectTargetCheck[];poolId?:string|null;poolName?:string|null};
 
 export type ClickStatsDays = 1 | 7 | 30;
 export type ClickStatsStatus = 'ready' | 'disabled' | 'no_data' | 'permission_denied' | 'unavailable';
@@ -54,5 +58,5 @@ export type StatsCenterReport = {
 export type TargetTemplate = {prefix:string;suffix:string};
 export type PoolCandidate = TargetTemplate & {id:string;enabled:boolean};
 export type Pool = {id:string;name:string;official:TargetTemplate;candidates:PoolCandidate[];updated:string;accountIds:string[];syncStatus?:{accountId:string;status:string;message:string}[]};
-export type TargetReport = {checkedAt:string;dnsMode?:'system'|'public';checks:{label:string;status:'passed'|'failed'|'unknown';message:string;checkedAt:string;source:'local';url:string;reason?:string;stage?:string;dnsMode?:'system'|'public'}[]};
+export type TargetReport = {checkedAt:string;dnsMode?:'system'|'public';checks:{label:string;status:'passed'|'failed'|'unknown';message:string;checkedAt:string;source:'local';url:string;reason?:string;stage?:string;dnsMode?:DnsMode}[]};
 export type PoolHealth = {poolId:string;accounts:{accountId:string;source:'mainland_provider'|'unconfigured'|'unknown';checkedAt:string|null;status:'healthy'|'unhealthy'|'unknown';candidates:{id:string;status:'healthy'|'unhealthy'|'unknown';checkedAt:string|null;message:string}[]}[]};

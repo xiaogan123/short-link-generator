@@ -59,7 +59,8 @@ export const BATCH_REASONS = {
 const networkReasons = ["virtual_dns_address", "dns_timeout", "dns_failed", "public_dns_timeout", "public_dns_failed", "cloud_unreachable", "probe_timeout", "probe_transport_error"];
 // Right after this batch wrote a placeholder record, a lookup may still see the old empty
 // answer: that is the same "wait a little" case as a network hiccup, not a wrong domain.
-const freshRecordReasons = [...networkReasons, "dns_no_answer", "public_dns_invalid_response"];
+// Public DNS may also still say "no such domain" for a record created moments ago.
+const freshRecordReasons = [...networkReasons, "dns_no_answer", "public_dns_invalid_response", "public_dns_no_such_domain"];
 // DomainCheck.reason values the backend sets when a check failed on the account's authorization:
 // "credential" = this computer could not use the saved authorization (本机授权 / 凭据),
 // "cloud_refused" = a Cloudflare API read answered HTTP 401 or 403.

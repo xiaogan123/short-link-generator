@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { normalizeHost } from './validators';
-import type { Action, ClickProtection, ClickStats, ClickStatsDays, ClickStatsTotals, DomainPreparation, Link, Plan, Pool, PoolHealth, RedirectCheck, Selftest, State, StatsCenterReport, StatsCenterRow, TargetReport } from './types';
+import type { Action, ClickProtection, ClickStats, ClickStatsDays, ClickStatsTotals, DomainPreparation, Link, Plan, Pool, PoolHealth, RedirectCheck, RedirectTargetCheck, Selftest, State, StatsCenterReport, StatsCenterRow, TargetReport } from './types';
 
 export const preview = new URLSearchParams(window.location.search).get('preview') === '1';
 const now = () => new Date().toISOString();
@@ -94,9 +94,30 @@ function previewDispatch(action: Action, payload: Record<string, unknown>): unkn
   if (action === 'check_link_redirect') {
     const link = local.links.find(item => item.domainId === payload.domainId && item.slug === payload.slug);
     if (!link) return {status:'unknown',message:'示例链接已不存在。',reason:'link_missing',checkedAt:now(),dnsMode:'system'} satisfies RedirectCheck;
-    const varied = new URLSearchParams(window.location.search).get('monitorPreview') === '1';
+    const params = new URLSearchParams(window.location.search);
+    const varied = params.get('monitorPreview') === '1';
+    const pool = (local.pools || []).find(item => item.id === link.poolId);
+    const mainlandUrl = pool ? (pool.candidates.find(item => item.enabled)?.prefix || '') : link.cnUrl;
+    const officialUrl = pool ? pool.official.prefix : link.defaultUrl;
+    const hostOf = (url: string) => { try { return new URL(url).host; } catch { return ''; } };
+    const labels = pool ? ['大陆访问地址','官网链接'] : ['中国大陆打开的网址','其他地区打开的网址'];
+    const passedTargets: RedirectTargetCheck[] = [
+      {role:'official',label:labels[1],host:hostOf(officialUrl),status:'passed',reason:'http_success',message:`${labels[1]} ${hostOf(officialUrl)} 能正常打开。`,dnsMode:'system'},
+      {role:'mainland',label:labels[0],host:hostOf(mainlandUrl),status:'passed',reason:'http_success',message:`${labels[0]} ${hostOf(mainlandUrl)} 能正常打开。`,dnsMode:'mainland'},
+    ];
+    const poolFields = {poolId:pool?.id ?? null,poolName:pool?.name ?? null};
+    // ?alertPreview=1: the first example link's mainland address no longer resolves, on every check,
+    // so the alert window opens after the (shortened) confirmation in preview.
+    if (params.get('alertPreview') === '1' && link === local.links[0]) {
+      const host = hostOf(mainlandUrl);
+      const fix = pool ? `请到「平台地址」页给「${pool.name}」换一个能用的大陆访问地址。` : '请编辑这条短链接，换一个能用的网址。';
+      const message = `${labels[0]} ${host} 的域名已经解析不出来了，大陆访客点这条短链会打不开。${fix}`;
+      return {status:'failed',message,reason:'dns_unresolvable',checkedAt:now(),dnsMode:'system',part:'target',...poolFields,
+        targets:[passedTargets[0],{role:'mainland',label:labels[0],host,status:'failed',reason:'dns_unresolvable',message,dnsMode:'mainland'}]} satisfies RedirectCheck;
+    }
     const status = !varied ? 'passed' : link.slug === 'guide' ? 'failed' : link.slug === 'news' ? 'unknown' : 'passed';
-    return {status,message:status === 'passed' ? '示例首跳符合预期。' : status === 'failed' ? '示例首跳位置不符。' : '示例网络状态未能确认。',reason:status === 'failed' ? 'location_mismatch' : undefined,checkedAt:now(),dnsMode:'system'} satisfies RedirectCheck;
+    return {status,message:status === 'passed' ? '示例短链接跳转正确，目标地址都能打开。' : status === 'failed' ? '示例首跳位置不符。' : '示例网络状态未能确认。',reason:status === 'failed' ? 'location_mismatch' : undefined,checkedAt:now(),dnsMode:'system',
+      part:status === 'passed' ? null : 'redirect',targets:status === 'failed' ? [] : passedTargets,...poolFields} satisfies RedirectCheck;
   }
   if (action === 'get_stats_center') {
     const accountId = typeof payload.accountId === 'string' ? payload.accountId : '';
@@ -349,7 +370,8 @@ function previewDispatch(action: Action, payload: Record<string, unknown>): unkn
   if (action === 'check_link_targets') {
     const dnsMode = payload.dnsMode === undefined ? 'system' : payload.dnsMode;
     if (dnsMode !== 'system' && dnsMode !== 'public') throw new Error('不支持的域名查询方式，请重新检测');
-    return {checkedAt:now(),dnsMode,checks:[{label:'中国大陆打开的网址',status:'unknown',message:'本地预览未发起网络检测。',checkedAt:now(),source:'local',url:'',dnsMode},{label:'其他地区打开的网址',status:'unknown',message:'本地预览未发起网络检测。',checkedAt:now(),source:'local',url:'',dnsMode}]} satisfies TargetReport;
+    // Like the desktop app, the mainland address is looked up through mainland public DNS first.
+    return {checkedAt:now(),dnsMode,checks:[{label:'中国大陆打开的网址',status:'unknown',message:'本地预览未发起网络检测。',checkedAt:now(),source:'local',url:'',dnsMode:'mainland'},{label:'其他地区打开的网址',status:'unknown',message:'本地预览未发起网络检测。',checkedAt:now(),source:'local',url:'',dnsMode}]} satisfies TargetReport;
   }
   if (action === 'check_pool_health') {const pool=(local.pools||[]).find(p=>p.id===payload.poolId);return {poolId:String(payload.poolId),accounts:(pool?.accountIds||[]).map(accountId=>({accountId,source:'unconfigured' as const,checkedAt:null,status:'unknown' as const,candidates:pool!.candidates.map(c=>({id:c.id,status:'unknown' as const,checkedAt:null,message:'本地预览未连接检测服务。'}))}))} satisfies PoolHealth;}
   if (action === 'prepare_monitor') return makePlan('启用检测服务',['配置您提供的 HTTPS 检测端点','保存密钥并启用定时检测'],['本地预览不会连接检测服务。'],'enable_monitor',{accountId:payload.accountId,endpoint:payload.endpoint});

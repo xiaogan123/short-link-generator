@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
 const MAX_BODY_BYTES: usize = 65_536;
 const MAX_RECORDS: usize = 64;
 const MAX_ALIASES: usize = 16;
@@ -21,22 +20,70 @@ const MAX_ATTEMPTS: usize = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE_ENTRIES: usize = 256;
+/// The mainland resolver only goes first; when it does not answer in time,
+/// the target check needs the rest of its budget for the ordinary lookup.
+const MAINLAND_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const MAINLAND_TOTAL_BUDGET: Duration = Duration::from_secs(6);
+
+/// The JSON DNS services in use. They agree on Status/TC/Answer/Authority but
+/// differ in content type and in how the question is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider {
+    /// Cloudflare: `application/dns-json`, `Question` is an array.
+    Cloudflare,
+    /// Alibaba public DNS (answers as a resolver in mainland China):
+    /// `application/json`, `Question` is a single object.
+    Alidns,
+}
+
+impl Provider {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "https://cloudflare-dns.com/dns-query",
+            Self::Alidns => "https://dns.alidns.com/resolve",
+        }
+    }
+    fn host(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare-dns.com",
+            Self::Alidns => "dns.alidns.com",
+        }
+    }
+    fn bootstrap(self) -> [SocketAddr; 2] {
+        let [a, b] = match self {
+            Self::Cloudflare => [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)],
+            Self::Alidns => [Ipv4Addr::new(223, 5, 5, 5), Ipv4Addr::new(223, 6, 6, 6)],
+        };
+        [
+            SocketAddr::new(IpAddr::V4(a), 443),
+            SocketAddr::new(IpAddr::V4(b), 443),
+        ]
+    }
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "application/dns-json",
+            Self::Alidns => "application/json",
+        }
+    }
+}
 
 type Lookup = Result<Vec<IpAddr>, CheckIssue>;
 type PendingLookup = Shared<BoxFuture<'static, Lookup>>;
 
 struct Resolver {
     client: Client,
+    provider: Provider,
     #[cfg(test)]
     test_endpoint: Option<String>,
 }
 
 impl Resolver {
+    #[cfg(test)]
     fn new() -> Result<Self, CheckIssue> {
-        let bootstrap = [
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 443),
-        ];
+        Self::new_for(Provider::Cloudflare)
+    }
+
+    fn new_for(provider: Provider) -> Result<Self, CheckIssue> {
         // The fixed HTTPS hostname supplies SNI/certificate verification. Its
         // fixed bootstrap addresses avoid consulting a system fake-IP resolver.
         let client = Client::builder()
@@ -45,11 +92,12 @@ impl Resolver {
             .https_only(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .resolve_to_addrs("cloudflare-dns.com", &bootstrap)
+            .resolve_to_addrs(provider.host(), &provider.bootstrap())
             .build()
             .map_err(|_| CheckIssue::ClientInitialization)?;
         Ok(Self {
             client,
+            provider,
             #[cfg(test)]
             test_endpoint: None,
         })
@@ -60,7 +108,7 @@ impl Resolver {
         if let Some(endpoint) = self.test_endpoint.as_deref() {
             return endpoint;
         }
-        ENDPOINT
+        self.provider.endpoint()
     }
 
     async fn query(&self, host: &str, record_type: u16) -> Result<Vec<IpAddr>, CheckIssue> {
@@ -71,7 +119,7 @@ impl Resolver {
             .client
             .get(self.endpoint())
             .query(&[("name", host), ("type", kind)])
-            .header(reqwest::header::ACCEPT, "application/dns-json")
+            .header(reqwest::header::ACCEPT, self.provider.content_type())
             .send()
             .await
             .map_err(transport_issue)?;
@@ -84,7 +132,7 @@ impl Resolver {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next())
             .map(str::trim);
-        if content_type != Some("application/dns-json") {
+        if content_type != Some(self.provider.content_type()) {
             return Err(CheckIssue::PublicDnsInvalidResponse);
         }
         if response
@@ -100,7 +148,7 @@ impl Resolver {
             }
             body.extend_from_slice(&chunk);
         }
-        parse_answer(&body, host, record_type)
+        parse_answer_as(&body, host, record_type, self.provider)
     }
 
     /// One attempt: both families, strict parsing and address validation.
@@ -108,7 +156,8 @@ impl Resolver {
         let host = public_host(host)?;
         // Require both query results. A successful family must not conceal an
         // error, malformed record, private address or virtual address in the other.
-        let (v4, v6) = tokio::try_join!(self.query(&host, 1), self.query(&host, 28))?;
+        let (v4, v6) = tokio::join!(self.query(&host, 1), self.query(&host, 28));
+        let (v4, v6) = combine_families(v4, v6)?;
         let mut ips: Vec<_> = v4.into_iter().chain(v6).collect();
         ips.sort_unstable();
         ips.dedup();
@@ -130,6 +179,11 @@ impl Resolver {
 
     #[cfg(test)]
     fn for_test(endpoint: String, timeout: Duration) -> Self {
+        Self::for_test_as(Provider::Cloudflare, endpoint, timeout)
+    }
+
+    #[cfg(test)]
+    fn for_test_as(provider: Provider, endpoint: String, timeout: Duration) -> Self {
         Self {
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -137,8 +191,25 @@ impl Resolver {
                 .timeout(timeout)
                 .build()
                 .unwrap(),
+            provider,
             test_endpoint: Some(endpoint),
         }
+    }
+}
+
+/// "No such domain" holds only when the other family agrees or is empty; any
+/// other failure in either family wins, so an outage is never read as NXDOMAIN.
+fn combine_families(v4: Lookup, v6: Lookup) -> Result<(Vec<IpAddr>, Vec<IpAddr>), CheckIssue> {
+    use CheckIssue::PublicDnsNoSuchDomain as Missing;
+    match (v4, v6) {
+        (Ok(v4), Ok(v6)) => Ok((v4, v6)),
+        (Err(issue), _) | (_, Err(issue)) if issue != Missing => Err(issue),
+        (Err(_), Err(_)) => Err(Missing),
+        (Err(_), Ok(other)) | (Ok(other), Err(_)) => Err(if other.is_empty() {
+            Missing
+        } else {
+            CheckIssue::PublicDnsInvalidResponse
+        }),
     }
 }
 
@@ -147,6 +218,8 @@ impl Resolver {
 struct CachedResolver {
     resolver: Resolver,
     ttl: Duration,
+    attempt_timeout: Duration,
+    total_budget: Duration,
     cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
     in_flight: Mutex<HashMap<String, PendingLookup>>,
 }
@@ -166,9 +239,20 @@ fn retryable(issue: &CheckIssue) -> bool {
 
 impl CachedResolver {
     fn new(resolver: Resolver, ttl: Duration) -> Self {
+        Self::with_budget(resolver, ttl, ATTEMPT_TIMEOUT, TOTAL_BUDGET)
+    }
+
+    fn with_budget(
+        resolver: Resolver,
+        ttl: Duration,
+        attempt_timeout: Duration,
+        total_budget: Duration,
+    ) -> Self {
         Self {
             resolver,
             ttl,
+            attempt_timeout,
+            total_budget,
             cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
         }
@@ -267,9 +351,10 @@ impl CachedResolver {
         let attempts = async {
             let mut attempt = 1;
             loop {
-                let result = tokio::time::timeout(ATTEMPT_TIMEOUT, self.resolver.resolve_ips(host))
-                    .await
-                    .unwrap_or(Err(CheckIssue::PublicDnsTimeout));
+                let result =
+                    tokio::time::timeout(self.attempt_timeout, self.resolver.resolve_ips(host))
+                        .await
+                        .unwrap_or(Err(CheckIssue::PublicDnsTimeout));
                 match result {
                     Err(issue) if retryable(&issue) && attempt < MAX_ATTEMPTS => {
                         attempt += 1;
@@ -279,7 +364,7 @@ impl CachedResolver {
                 }
             }
         };
-        tokio::time::timeout(TOTAL_BUDGET, attempts)
+        tokio::time::timeout(self.total_budget, attempts)
             .await
             .unwrap_or(Err(CheckIssue::PublicDnsTimeout))
     }
@@ -300,19 +385,43 @@ fn with_port(ips: Vec<IpAddr>, port: u16) -> Result<Vec<SocketAddr>, CheckIssue>
     Ok(addresses)
 }
 
-fn shared_resolver() -> Result<Arc<CachedResolver>, CheckIssue> {
-    static SHARED: OnceLock<Arc<CachedResolver>> = OnceLock::new();
-    if let Some(shared) = SHARED.get() {
+/// One process-wide instance per provider: each keeps its own cache,
+/// retries, in-flight sharing and HTTPS connection.
+fn shared_resolver(provider: Provider) -> Result<Arc<CachedResolver>, CheckIssue> {
+    static CLOUDFLARE: OnceLock<Arc<CachedResolver>> = OnceLock::new();
+    static ALIDNS: OnceLock<Arc<CachedResolver>> = OnceLock::new();
+    let slot = match provider {
+        Provider::Cloudflare => &CLOUDFLARE,
+        Provider::Alidns => &ALIDNS,
+    };
+    if let Some(shared) = slot.get() {
         return Ok(Arc::clone(shared));
     }
-    let built = Arc::new(CachedResolver::new(Resolver::new()?, CACHE_TTL));
-    Ok(Arc::clone(SHARED.get_or_init(|| built)))
+    let resolver = Resolver::new_for(provider)?;
+    let built = Arc::new(match provider {
+        Provider::Cloudflare => CachedResolver::new(resolver, CACHE_TTL),
+        Provider::Alidns => CachedResolver::with_budget(
+            resolver,
+            CACHE_TTL,
+            MAINLAND_ATTEMPT_TIMEOUT,
+            MAINLAND_TOTAL_BUDGET,
+        ),
+    });
+    Ok(Arc::clone(slot.get_or_init(|| built)))
 }
 
 pub(super) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, CheckIssue> {
     // Reject local/reserved names before constructing a network request.
     public_host(host)?;
-    shared_resolver()?.resolve(host, port).await
+    shared_resolver(Provider::Cloudflare)?
+        .resolve(host, port)
+        .await
+}
+
+/// Resolves through the mainland public resolver (see [`Provider::Alidns`]).
+pub(super) async fn resolve_mainland(host: &str, port: u16) -> Result<Vec<SocketAddr>, CheckIssue> {
+    public_host(host)?;
+    shared_resolver(Provider::Alidns)?.resolve(host, port).await
 }
 
 fn transport_issue(error: reqwest::Error) -> CheckIssue {
@@ -361,23 +470,45 @@ fn public_host(host: &str) -> Result<String, CheckIssue> {
     Ok(host)
 }
 
+#[cfg(test)]
 fn parse_answer(body: &[u8], host: &str, record_type: u16) -> Result<Vec<IpAddr>, CheckIssue> {
+    parse_answer_as(body, host, record_type, Provider::Cloudflare)
+}
+
+fn parse_answer_as(
+    body: &[u8],
+    host: &str,
+    record_type: u16,
+    provider: Provider,
+) -> Result<Vec<IpAddr>, CheckIssue> {
     if body.len() > MAX_BODY_BYTES {
         return Err(CheckIssue::PublicDnsResponseTooLarge);
     }
     let payload: Value =
         serde_json::from_slice(body).map_err(|_| CheckIssue::PublicDnsInvalidResponse)?;
-    if payload["Status"].as_u64() != Some(0) || payload["TC"].as_bool() != Some(false) {
+    // 0 = answer (possibly without records), 3 = NXDOMAIN; anything else is
+    // a resolver failure that says nothing about the domain.
+    let status = payload["Status"]
+        .as_u64()
+        .filter(|status| *status == 0 || *status == 3)
+        .ok_or(CheckIssue::PublicDnsInvalidResponse)?;
+    if payload["TC"].as_bool() != Some(false) {
         return Err(CheckIssue::PublicDnsInvalidResponse);
     }
-    let questions = payload["Question"]
-        .as_array()
-        .ok_or(CheckIssue::PublicDnsInvalidResponse)?;
+    let question = match provider {
+        Provider::Cloudflare => match payload["Question"].as_array() {
+            Some(questions) if questions.len() == 1 => &questions[0],
+            _ => return Err(CheckIssue::PublicDnsInvalidResponse),
+        },
+        Provider::Alidns => match &payload["Question"] {
+            question @ Value::Object(_) => question,
+            _ => return Err(CheckIssue::PublicDnsInvalidResponse),
+        },
+    };
     let host = dns_name(host)?;
-    if questions.len() != 1
-        || questions[0]["type"].as_u64() != Some(record_type as u64)
+    if question["type"].as_u64() != Some(record_type as u64)
         || dns_name(
-            questions[0]["name"]
+            question["name"]
                 .as_str()
                 .ok_or(CheckIssue::PublicDnsInvalidResponse)?,
         )? != host
@@ -395,6 +526,11 @@ fn parse_answer(body: &[u8], host: &str, record_type: u16) -> Result<Vec<IpAddr>
     }
     if total_records > MAX_RECORDS {
         return Err(CheckIssue::PublicDnsResponseTooLarge);
+    }
+    if status == 3 {
+        // The records of an NXDOMAIN answer (usually the zone's SOA) are not
+        // needed: the question above already matched this host and type.
+        return Err(CheckIssue::PublicDnsNoSuchDomain);
     }
     let Some(answers) = payload.get("Answer") else {
         return Ok(Vec::new());
@@ -531,8 +667,11 @@ mod tests {
         let base = answer(1, &["1.1.1.1"]);
         let mut invalid = Vec::new();
         for (field, value) in [
-            ("Status", json!(3)),
+            // Status 3 (NXDOMAIN) has its own result: see the next test.
+            ("Status", json!(2)),
+            ("Status", json!(5)),
             ("Status", json!("0")),
+            ("Status", json!("3")),
             ("TC", json!(true)),
             ("TC", Value::Null),
             ("Question", json!([])),
@@ -584,6 +723,304 @@ mod tests {
             parse_answer(b"[]", "example.org", 1),
             Err(CheckIssue::PublicDnsInvalidResponse)
         );
+    }
+
+    fn nxdomain(kind: u16) -> Value {
+        json!({
+            "Status": 3, "TC": false,
+            "Question": [{"name": "example.org.", "type": kind}],
+            "Authority": [{"name":"org.","type":6,"TTL":900,"data":"a0.org.afilias-nst.info. noc.afilias-nst.info. 1 1800 900 604800 86400"}]
+        })
+    }
+
+    fn alidns(kind: u16, ips: &[&str]) -> Value {
+        json!({
+            "Status": 0, "TC": false, "RD": true, "RA": true, "AD": false, "CD": false,
+            "Question": {"name": "example.org.", "type": kind},
+            "Answer": ips.iter().map(|ip| json!({"name": "example.org.", "type":kind,"TTL":300,"data":ip})).collect::<Vec<_>>()
+        })
+    }
+
+    fn parse_ali(value: Value, kind: u16) -> Result<Vec<IpAddr>, CheckIssue> {
+        parse_answer_as(
+            &serde_json::to_vec(&value).unwrap(),
+            "example.org",
+            kind,
+            Provider::Alidns,
+        )
+    }
+
+    #[test]
+    fn status_3_is_no_such_domain_only_after_the_answer_shape_checks_pass() {
+        for kind in [1, 28] {
+            assert_eq!(
+                parse(nxdomain(kind), kind),
+                Err(CheckIssue::PublicDnsNoSuchDomain)
+            );
+        }
+        // The reported case: the name is a CNAME whose target no longer
+        // exists. The answer keeps the alias; the status decides.
+        let mut dangling = nxdomain(1);
+        dangling["Answer"] =
+            json!([{"name":"example.org.","type":5,"TTL":600,"data":"gone.example.net."}]);
+        assert_eq!(
+            parse(dangling.clone(), 1),
+            Err(CheckIssue::PublicDnsNoSuchDomain)
+        );
+        dangling["Question"] = json!({"name":"example.org.","type":1});
+        assert_eq!(
+            parse_ali(dangling, 1),
+            Err(CheckIssue::PublicDnsNoSuchDomain)
+        );
+        // NXDOMAIN without any records is still NXDOMAIN.
+        let mut bare = nxdomain(1);
+        bare.as_object_mut().unwrap().remove("Authority");
+        assert_eq!(parse(bare, 1), Err(CheckIssue::PublicDnsNoSuchDomain));
+        // The question, TC and record-list shape are still checked first.
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("TC", json!(true)),
+            ("TC", Value::Null),
+            ("Question", json!([])),
+            ("Question", json!({"name":"example.org.","type":1})),
+            ("Authority", json!({})),
+            ("Answer", json!("none")),
+        ] {
+            let mut changed = nxdomain(1);
+            changed[field] = value;
+            invalid.push(changed);
+        }
+        for (field, value) in [("name", json!("other.example.org.")), ("type", json!(28))] {
+            let mut changed = nxdomain(1);
+            changed["Question"][0][field] = value;
+            invalid.push(changed);
+        }
+        for value in invalid {
+            assert_eq!(
+                parse(value.clone(), 1),
+                Err(CheckIssue::PublicDnsInvalidResponse),
+                "{value}"
+            );
+        }
+        let mut crowded = nxdomain(1);
+        crowded["Additional"] = json!(vec![json!({}); MAX_RECORDS]);
+        assert_eq!(
+            parse(crowded, 1),
+            Err(CheckIssue::PublicDnsResponseTooLarge)
+        );
+    }
+
+    #[test]
+    fn alidns_answers_use_an_object_question_and_a_trailing_dot() {
+        assert_eq!(
+            parse_ali(alidns(1, &["1.1.1.1"]), 1).unwrap(),
+            vec!["1.1.1.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            parse_ali(alidns(28, &["2606:4700:4700::1111"]), 28).unwrap(),
+            vec!["2606:4700:4700::1111".parse::<IpAddr>().unwrap()]
+        );
+        let mut without_dot = alidns(1, &["1.1.1.1"]);
+        without_dot["Question"]["name"] = json!("EXAMPLE.org");
+        assert!(parse_ali(without_dot, 1).is_ok());
+        let mut chained = alidns(1, &[]);
+        chained["Answer"] = json!([
+            {"name":"example.org.","type":5,"TTL":600,"data":"edge.example.net."},
+            {"name":"edge.example.net.","type":1,"TTL":60,"data":"1.1.1.1"}
+        ]);
+        assert_eq!(parse_ali(chained, 1).unwrap().len(), 1);
+        let mut missing = alidns(1, &[]);
+        missing["Status"] = json!(3);
+        missing.as_object_mut().unwrap().remove("Answer");
+        assert_eq!(
+            parse_ali(missing, 1),
+            Err(CheckIssue::PublicDnsNoSuchDomain)
+        );
+        // Each provider's question shape is accepted only from that provider.
+        assert_eq!(
+            parse(alidns(1, &["1.1.1.1"]), 1),
+            Err(CheckIssue::PublicDnsInvalidResponse)
+        );
+        assert_eq!(
+            parse_ali(answer(1, &["1.1.1.1"]), 1),
+            Err(CheckIssue::PublicDnsInvalidResponse)
+        );
+    }
+
+    #[test]
+    fn alidns_malformed_answers_are_rejected_like_cloudflare_ones() {
+        let base = alidns(1, &["1.1.1.1"]);
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("Status", json!(2)),
+            ("Status", json!("0")),
+            ("TC", json!(true)),
+            ("TC", Value::Null),
+            ("Question", Value::Null),
+            ("Question", json!("example.org.")),
+            ("Question", json!([{"name":"example.org.","type":1}])),
+            ("Answer", Value::Null),
+            ("Authority", json!({})),
+        ] {
+            let mut changed = base.clone();
+            changed[field] = value;
+            invalid.push(changed);
+        }
+        for (field, value) in [
+            ("name", json!("other.example.org.")),
+            ("name", Value::Null),
+            ("type", json!(28)),
+            ("type", json!("1")),
+        ] {
+            let mut changed = base.clone();
+            changed["Question"][field] = value;
+            invalid.push(changed);
+        }
+        for (field, value) in [
+            ("name", json!("unrelated.example.org.")),
+            ("type", json!(28)),
+            ("TTL", json!(-1)),
+            ("data", json!("1.1.1.1 junk")),
+            ("data", json!("2606:4700:4700::1111")),
+        ] {
+            let mut changed = base.clone();
+            changed["Answer"][0][field] = value;
+            invalid.push(changed);
+        }
+        for value in invalid {
+            assert_eq!(
+                parse_ali(value.clone(), 1),
+                Err(CheckIssue::PublicDnsInvalidResponse),
+                "{value}"
+            );
+        }
+        let mut crowded = base.clone();
+        crowded["Answer"] = json!(vec![
+            json!({"name":"example.org.","type":1,"TTL":1,"data":"1.1.1.1"});
+            MAX_RECORDS + 1
+        ]);
+        assert_eq!(
+            parse_ali(crowded, 1),
+            Err(CheckIssue::PublicDnsResponseTooLarge)
+        );
+        assert_eq!(
+            parse_answer_as(b"not-json", "example.org", 1, Provider::Alidns),
+            Err(CheckIssue::PublicDnsInvalidResponse)
+        );
+    }
+
+    fn ali_resolver(server: &MockServer) -> Resolver {
+        Resolver::for_test_as(
+            Provider::Alidns,
+            format!("{}/resolve", server.uri()),
+            Duration::from_secs(1),
+        )
+    }
+
+    async fn mount_ali(server: &MockServer, kind: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/resolve"))
+            .and(query_param("name", "example.org"))
+            .and(query_param("type", kind))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn alidns_queries_over_http_accept_only_its_own_content_type() {
+        let server = MockServer::start().await;
+        mount_ali(
+            &server,
+            "A",
+            ResponseTemplate::new(200)
+                .set_body_raw(alidns(1, &["1.1.1.1"]).to_string(), "application/json"),
+        )
+        .await;
+        mount_ali(
+            &server,
+            "AAAA",
+            ResponseTemplate::new(200)
+                .set_body_raw(alidns(28, &[]).to_string(), "application/json"),
+        )
+        .await;
+        assert_eq!(
+            ali_resolver(&server).resolve("example.org", 443).await,
+            Ok(vec!["1.1.1.1:443".parse().unwrap()])
+        );
+        for request in server.received_requests().await.unwrap() {
+            let query: HashMap<_, _> = request.url.query_pairs().collect();
+            assert_eq!(query.len(), 2);
+            assert_eq!(request.headers["accept"], "application/json");
+            assert!(!request.headers.contains_key("cookie"));
+        }
+        // The Cloudflare content type is not accepted from this provider.
+        let server = MockServer::start().await;
+        mount_ali(&server, "A", dns_response(alidns(1, &["1.1.1.1"]))).await;
+        mount_ali(&server, "AAAA", dns_response(alidns(28, &[]))).await;
+        assert_eq!(
+            ali_resolver(&server).resolve("example.org", 443).await,
+            Err(CheckIssue::PublicDnsInvalidResponse)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_such_domain_needs_both_families_to_agree_and_is_never_retried_or_cached() {
+        let ali = |value: Value| {
+            ResponseTemplate::new(200).set_body_raw(value.to_string(), "application/json")
+        };
+        let mut nx_a = nxdomain(1);
+        nx_a["Question"] = json!({"name":"example.org.","type":1});
+        let mut nx_aaaa = nxdomain(28);
+        nx_aaaa["Question"] = json!({"name":"example.org.","type":28});
+        for (v4, v6, expected) in [
+            (
+                ali(nx_a.clone()),
+                ali(nx_aaaa.clone()),
+                CheckIssue::PublicDnsNoSuchDomain,
+            ),
+            (
+                ali(nx_a.clone()),
+                ali(alidns(28, &[])),
+                CheckIssue::PublicDnsNoSuchDomain,
+            ),
+            // One family has an address: contradictory, not "does not exist".
+            (
+                ali(nx_a.clone()),
+                ali(alidns(28, &["2606:4700:4700::1111"])),
+                CheckIssue::PublicDnsInvalidResponse,
+            ),
+            // An outage in the other family is never turned into NXDOMAIN.
+            (
+                ali(nx_a.clone()),
+                ResponseTemplate::new(503),
+                CheckIssue::PublicDnsFailed,
+            ),
+            (
+                ResponseTemplate::new(200).set_body_raw("x", "application/json"),
+                ali(nx_aaaa.clone()),
+                CheckIssue::PublicDnsInvalidResponse,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_ali(&server, "A", v4).await;
+            mount_ali(&server, "AAAA", v6).await;
+            let layer = CachedResolver::for_test(ali_resolver(&server), CACHE_TTL);
+            assert_eq!(
+                layer.resolve("example.org", 443).await,
+                Err(expected.clone())
+            );
+            if expected != CheckIssue::PublicDnsFailed {
+                assert_eq!(requests_of(&server, "A").await, 1, "{expected:?}");
+                // Not cached: the next lookup asks again.
+                assert_eq!(
+                    layer.resolve("example.org", 443).await,
+                    Err(expected.clone())
+                );
+                assert_eq!(requests_of(&server, "A").await, 2, "{expected:?}");
+            }
+        }
+        assert!(!retryable(&CheckIssue::PublicDnsNoSuchDomain));
     }
 
     #[test]

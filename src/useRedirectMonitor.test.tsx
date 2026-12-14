@@ -9,7 +9,8 @@ const tick = async (ms=0) => {await act(async()=>{await vi.advanceTimersByTimeAs
 beforeEach(()=>{vi.useFakeTimers();vi.setSystemTime(new Date('2026-10-17T00:00:00Z'));localStorage.clear();});
 afterEach(()=>{cleanup();vi.useRealTimers();localStorage.clear();});
 
-it('defaults off, checks once on enable, then repeats after 48 hours without overlap',async()=>{
+it('defaults off, checks once on enable, then repeats after 12 hours without overlap',async()=>{
+  expect(MONITOR_INTERVAL_MS).toBe(12*60*60_000);
   let release!: (value:RedirectCheck)=>void;
   const check=vi.fn().mockImplementationOnce(()=>new Promise<RedirectCheck>(resolve=>{release=resolve;})).mockImplementation(()=>Promise.resolve(report('passed')));
   const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
@@ -201,12 +202,12 @@ it('clears pending state on disable and starts a fresh cycle after re-enable',as
 });
 
 
-it('remembers a healthy completion across restart and waits the full 48 hours',async()=>{
+it('remembers a healthy completion across restart and waits the full 12 hours',async()=>{
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   const first=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   act(()=>first.result.current.setEnabled(true));await tick();
   first.unmount();
-  await tick(47*60*60_000);
+  await tick(11*60*60_000);
   const second=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   await tick();
   expect(second.result.current.lastCompletion).toBe('2026-10-17T00:00:00.000Z');
@@ -215,7 +216,7 @@ it('remembers a healthy completion across restart and waits the full 48 hours',a
   expect(check).toHaveBeenCalledTimes(1);
   await tick(60_000);
   expect(check).toHaveBeenCalledTimes(2);
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBe('2026-10-19T00:00:00.000Z');
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBe('2026-10-17T12:00:00.000Z');
 });
 
 it('catches up only once after several closed days and retains manual run',async()=>{
@@ -298,7 +299,7 @@ it.each(['paused','offline'])('retries after the last in-flight check completes 
   online.mockRestore();
 });
 
-it('keeps the 48-hour deadline and result age safe when the wall clock moves backwards',async()=>{
+it('keeps the 12-hour deadline and result age safe when the wall clock moves backwards',async()=>{
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   const {result,rerender}=renderHook(({paused})=>useRedirectMonitor({state:base,paused,ready:true,check}),{initialProps:{paused:false}});
   act(()=>result.current.setEnabled(true));await tick();
@@ -352,14 +353,14 @@ it('checks only changed or added identities without postponing the regular full 
   const {result,rerender}=renderHook(({state})=>useRedirectMonitor({state,paused:false,ready:true,check}),{initialProps:{state:initial}});
   act(()=>result.current.setEnabled(true));await tick(250);
   const fullCompletion=result.current.lastCompletion;
-  await tick(24*60*60_000);
+  await tick(6*60*60_000);
   const edited={...initial,links:[{...initial.links[0],updated:'u2',defaultUrl:'https://example.org/new'},initial.links[1]]};
   rerender({state:edited});await tick();
   expect(check.mock.calls).toHaveLength(3);
   expect(check).toHaveBeenLastCalledWith('d','one');
   expect(result.current.lastCompletion).toBe(fullCompletion);
   expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
-  await tick(24*60*60_000+60_000);
+  await tick(6*60*60_000+60_000);
   expect(check).toHaveBeenCalledTimes(5);
 });
 
@@ -552,7 +553,7 @@ it('keeps busy links in the round, backs off 1, 3 and 10 minutes, and completes 
   expect(result.current.lastCompletion).not.toBeNull();
   expect(result.current.resultStatus).toBe('healthy');
   expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).not.toBeNull();
-  // The round waited 14 minutes in total; the next one counts 48 hours from its start.
+  // The round waited 14 minutes in total; the next one counts 12 hours from its start.
   const next=Date.parse(result.current.nextCheckAt!)-Date.now();
   const waited=BUSY_BACKOFF_MS.reduce((sum,value)=>sum+value,0);
   expect(next).toBeGreaterThan(MONITOR_INTERVAL_MS-waited-60_000);
@@ -605,7 +606,7 @@ it('resumes an interrupted full round from where it stopped instead of starting 
 });
 
 it('marks a restored healthy result as the previous run until this session checks again',async()=>{
-  const saved='2026-10-16T12:00:00.000Z';
+  const saved='2026-10-16T18:00:00.000Z';
   localStorage.setItem('redirect-monitor-preview-enabled','true');
   localStorage.setItem('redirect-monitor-preview-enabled-completed-at',saved);
   const check=vi.fn(()=>Promise.resolve(report('passed')));
@@ -674,5 +675,51 @@ it('treats the three worker failure reasons as ordinary failures and keeps the b
     expect(result.current.getRecord(base.links[0])).toMatchObject({phase:'alert',message,unresolvedAlert:true});
     expect(result.current.waitingForBackend).toBe(false);
     unmount();localStorage.clear();
+  }
+});
+
+it('keeps where a confirmed failure is and which target addresses failed, and exposes it as an alert',async()=>{
+  const target=(status:RedirectCheck['status']):RedirectCheck=>({...report(status,status==='failed'?'dns_unresolvable':undefined),part:status==='passed'?null:'target',poolId:'pool1',poolName:'示例平台',
+    targets:[{role:'official',label:'官网链接',host:'www.example.org',status:'passed',reason:'http_success',message:'ok',dnsMode:'system'},
+      {role:'mainland',label:'大陆访问地址',host:'mirror.example',status,reason:status==='failed'?'dns_unresolvable':'http_success',message:'m',dnsMode:'mainland'}]});
+  const check=vi.fn().mockResolvedValueOnce(target('failed')).mockResolvedValueOnce(target('failed')).mockResolvedValueOnce(target('passed'));
+  const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
+  act(()=>result.current.setEnabled(true)); await tick();
+  expect(result.current.alerts).toEqual([]);
+  expect(result.current.alertKeys.size).toBe(0);
+  await tick(CONFIRM_DELAY_MS);
+  const record=result.current.getRecord(base.links[0])!;
+  expect(record.phase).toBe('alert');
+  expect(record).toMatchObject({part:'target',reason:'dns_unresolvable',poolId:'pool1',poolName:'示例平台',dnsMode:'system',
+    issues:[{role:'mainland',label:'大陆访问地址',host:'mirror.example',reason:'dns_unresolvable'}]});
+  expect(result.current.alerts.map(alert=>alert.key)).toEqual([JSON.stringify(['d','one'])]);
+  expect(result.current.alerts[0].domain?.host).toBe('go.example.com');
+  expect([...result.current.alertKeys]).toEqual([JSON.stringify(['d','one'])]);
+  act(()=>result.current.runNow()); await tick();
+  expect(result.current.getRecord(base.links[0])?.phase).toBe('healthy');
+  expect(result.current.alerts).toEqual([]);
+  expect(result.current.alertKeys.size).toBe(0);
+});
+
+it('accepts mainland lookups and the new report fields, and rejects malformed ones',async()=>{
+  const good:RedirectCheck={...report('passed'),dnsMode:'mainland',part:null,targets:[],poolId:null,poolName:null};
+  const bad=[
+    {...good,dnsMode:'other'},
+    {...good,part:'elsewhere'},
+    {...good,targets:'none'},
+    {...good,targets:[{role:'mainland',label:'x',host:'h',status:'broken',reason:'r',message:'m',dnsMode:'system'}]},
+    {...good,targets:[{role:'other',label:'x',host:'h',status:'passed',reason:'r',message:'m',dnsMode:'system'}]},
+    {...good,targets:[{role:'mainland',label:'x',host:7,status:'passed',reason:'r',message:'m',dnsMode:'system'}]},
+    {...good,poolName:5},
+  ];
+  for(const value of [good,...bad]){
+    const check=vi.fn().mockResolvedValue(value);
+    const {result,unmount}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
+    act(()=>result.current.setEnabled(true)); await tick();
+    const record=result.current.getRecord(base.links[0])!;
+    if(value===good){expect(record.phase).toBe('healthy');expect(record.dnsMode).toBe('mainland');}
+    else {expect(record.phase).toBe('attention');expect(record.message).toBe('巡检返回内容无效。');}
+    act(()=>result.current.setEnabled(false));
+    unmount();
   }
 });

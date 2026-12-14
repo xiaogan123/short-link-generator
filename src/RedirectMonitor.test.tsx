@@ -9,7 +9,10 @@ const record=(phase:VisibleMonitorRecord['phase'],stale=false):VisibleMonitorRec
 it('labels confirmed, pending, unknown and expired results without reusing manual detection wording',()=>{
   expect(monitorDisplay(record('healthy')).label).toBe('首跳符合预期');
   expect(monitorDisplay(record('pending')).label).toBe('待复查');
-  expect(monitorDisplay(record('alert')).label).toBe('首跳异常');
+  expect(monitorDisplay(record('alert')).label).toBe('短链接跳转异常');
+  expect(monitorDisplay({...record('alert'),part:'redirect'}).label).toBe('短链接跳转异常');
+  expect(monitorDisplay({...record('alert'),part:'target'}).label).toBe('目标地址打不开');
+  expect(monitorDisplay({...record('alert'),part:'target'}).tone).toBe('red');
   expect(monitorDisplay(record('attention')).label).toBe('需关注');
   expect(monitorDisplay({...record('attention'),unresolvedAlert:true}).label).toBe('异常待确认恢复');
   expect(monitorDisplay(record('healthy',true)).label).toBe('结果已过期');
@@ -17,7 +20,10 @@ it('labels confirmed, pending, unknown and expired results without reusing manua
 
 it('keeps banner language aligned with unresolved rows and does not imply an alert for unknown-only results',()=>{
   expect(monitorBannerText({alert:0,unresolved:1,attention:0})).toBe('自动巡检：1 条异常待确认恢复');
-  expect(monitorBannerText({alert:1,unresolved:1,attention:2})).toBe('自动巡检：1 条首跳异常，1 条异常待确认恢复，2 条需关注');
+  expect(monitorBannerText({alert:1,unresolved:1,attention:2})).toBe('自动巡检：1 条短链接跳转异常，1 条异常待确认恢复，2 条需关注');
+  expect(monitorBannerText({alert:2,unresolved:0,attention:0,alertTarget:2})).toBe('自动巡检：2 条短链接的目标地址打不开');
+  expect(monitorBannerText({alert:3,unresolved:0,attention:0,alertTarget:1})).toBe('自动巡检：3 条短链接打不开或跳转异常');
+  expect(monitorBannerText({alert:1,unresolved:0,attention:0,alertTarget:0})).toBe('自动巡检：1 条短链接跳转异常');
   expect(monitorBannerText({alert:0,unresolved:0,attention:1})).toBe('自动巡检：1 条需关注');
   expect(monitorBannerText({alert:0,unresolved:0,attention:0})).toBe('');
 });
@@ -25,8 +31,13 @@ it('keeps banner language aligned with unresolved rows and does not imply an ale
 it('shows the schedule and network limit, and keeps manual run gated',()=>{
   const onEnabled=vi.fn(),onRun=vi.fn();
   const {rerender}=render(<RedirectMonitor enabled={false} active={false} online={true} progress={{done:0,total:0}} lastCompletion={null} onEnabled={onEnabled} onRun={onRun} disabled={false}/>);
-  expect(screen.getByText(/每 48 小时/)).toBeTruthy();
-  expect(screen.getByText(/不代表大陆网络或目标网站可达/)).toBeTruthy();
+  expect(screen.getByText(/每 12 小时/)).toBeTruthy();
+  expect(screen.queryByText(/48 小时/)).toBeNull();
+  const note=screen.getByText(/巡检会查两件事/).textContent!;
+  expect(note).toContain('短链接是不是跳到了你设置的地址');
+  expect(note).toContain('大陆访问地址和官网链接还能不能打开');
+  expect(note).toContain('只在个别地区或个别运营商打不开的情况，这台电脑看不到');
+  for(const word of ['首跳','链路','兜底','回退'])expect(note).not.toContain(word);
   expect(screen.getByRole('button',{name:/立即巡检/}).hasAttribute('disabled')).toBe(true);
   fireEvent.click(screen.getByRole('checkbox'));
   expect(onEnabled).toHaveBeenCalledWith(true);

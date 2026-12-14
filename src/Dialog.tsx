@@ -1,10 +1,22 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { X, WarningCircle } from '@phosphor-icons/react';
 
 type Modal = { element: HTMLDivElement; scrim: HTMLDivElement; previous: HTMLElement | null };
 const modals = new Set<Modal>();
 const inertBefore = new Map<Element, string | null>();
 const focusSelector = 'button, input, select, textarea, summary, a[href], [tabindex]';
+const openListeners = new Set<() => void>();
+function announceOpenDialogs() {
+  for (const listener of [...openListeners]) listener();
+}
+function subscribeOpenDialogs(listener: () => void) {
+  openListeners.add(listener);
+  return () => { openListeners.delete(listener); };
+}
+/** How many dialogs are open anywhere in the app, so a notice can wait for them to close. */
+export function useOpenDialogCount() {
+  return useSyncExternalStore(subscribeOpenDialogs, () => modals.size, () => 0);
+}
 
 function topModal() {
   return [...modals].filter(item => item.element.isConnected).sort((left, right) =>
@@ -119,6 +131,7 @@ export default function Dialog({ title, children, onClose, footer, wide = false,
     const modal: Modal = { element: dialog.current!, scrim: scrim.current!, previous: document.activeElement as HTMLElement | null };
     modals.add(modal);
     syncInert();
+    announceOpenDialogs();
     if (topModal() === modal) focusInitial(modal);
 
     const onKey = (event: KeyboardEvent) => {
@@ -175,6 +188,7 @@ export default function Dialog({ title, children, onClose, footer, wide = false,
       document.removeEventListener('focusin', onFocus);
       modals.delete(modal);
       syncInert();
+      announceOpenDialogs();
       if (!wasTop) return;
       const next = topModal();
       if (modal.previous?.isConnected && isAvailable(modal.previous)

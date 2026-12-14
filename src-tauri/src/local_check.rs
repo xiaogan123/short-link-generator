@@ -1,5 +1,5 @@
 use chrono::Utc;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -7,11 +7,15 @@ use std::{
 };
 
 mod public_dns;
+pub(crate) mod target;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DnsMode {
     System,
     Public,
+    /// Public DNS that answers as a resolver inside mainland China does. Only
+    /// target checks use it; requests from the interface never select it.
+    Mainland,
 }
 
 impl DnsMode {
@@ -19,6 +23,7 @@ impl DnsMode {
         match self {
             Self::System => "system",
             Self::Public => "public",
+            Self::Mainland => "mainland",
         }
     }
 }
@@ -80,6 +85,8 @@ pub(crate) enum CheckIssue {
     PublicDnsFailed,
     PublicDnsInvalidResponse,
     PublicDnsResponseTooLarge,
+    /// Public DNS answered that the name does not exist (NXDOMAIN).
+    PublicDnsNoSuchDomain,
     VirtualAddress,
     NonPublicAddress,
     ClientInitialization,
@@ -96,6 +103,7 @@ impl CheckIssue {
             Self::PublicDnsFailed => ("public_dns_failed", "dns", "未能从公共 DNS 查询网站地址，尚未连接网站，请稍后重试"),
             Self::PublicDnsInvalidResponse => ("public_dns_invalid_response", "dns", "公共 DNS 返回的信息不完整或不匹配，已停止检测，尚未连接网站"),
             Self::PublicDnsResponseTooLarge => ("public_dns_response_too_large", "dns", "公共 DNS 返回的信息超出检查范围，已停止检测，尚未连接网站"),
+            Self::PublicDnsNoSuchDomain => ("public_dns_no_such_domain", "dns", "公共 DNS 查不到这个域名（域名不存在或解析已撤掉），尚未连接网站"),
             Self::VirtualAddress => ("virtual_dns_address", "dns", "本机网络设置影响了检测：域名返回虚拟地址范围，可能与代理或 VPN 有关。尚未连接网站，不能据此判断网站是否可用"),
             Self::NonPublicAddress => ("blocked_non_public_address", "dns", "域名指向非公开地址，已停止检测。尚未连接网站，请检查域名和本机网络设置"),
             Self::ClientInitialization => ("client_initialization", "connection", "无法启动网站检查，请稍后重试"),
@@ -109,9 +117,14 @@ fn virtual_address(ip: IpAddr) -> bool {
             let [a, b, _, _] = v.octets();
             a == 198 && (b == 18 || b == 19)
         }
-        IpAddr::V6(v) => v
-            .to_ipv4_mapped()
-            .is_some_and(|v| virtual_address(IpAddr::V4(v))),
+        // Proxy and VPN tools hand out IPv6 fake addresses from fc00::/18.
+        // The rest of fc00::/7 stays an ordinary non-public address.
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            (s[0] == 0xfc00 && (s[1] & 0xc000) == 0)
+                || v.to_ipv4_mapped()
+                    .is_some_and(|v| virtual_address(IpAddr::V4(v)))
+        }
     }
 }
 
@@ -131,10 +144,6 @@ fn validate_addresses(addrs: &[SocketAddr]) -> Result<(), CheckIssue> {
         return Err(CheckIssue::VirtualAddress);
     }
     Ok(())
-}
-
-async fn client_for(url: &url::Url, mode: DnsMode) -> Result<Client, CheckIssue> {
-    client_for_with_timeout(url, mode, Duration::from_secs(6)).await
 }
 
 pub(crate) async fn client_for_probe(
@@ -167,6 +176,8 @@ async fn client_for_with_timeout(
         vec![SocketAddr::new(ip, port)]
     } else if mode == DnsMode::Public {
         public_dns::resolve(host, port).await?
+    } else if mode == DnsMode::Mainland {
+        public_dns::resolve_mainland(host, port).await?
     } else {
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -188,165 +199,55 @@ async fn client_for_with_timeout(
         .map_err(|_| CheckIssue::ClientInitialization)
 }
 
+#[cfg(test)]
 pub async fn check(label: &str, initial: &str) -> Value {
     check_with_mode(label, initial, DnsMode::System).await
 }
 
+#[cfg(test)]
 pub async fn check_with_mode(label: &str, initial: &str, mode: DnsMode) -> Value {
-    let mut value = check_inner(label, initial, mode).await;
-    value["dnsMode"] = json!(mode.as_str());
-    value
+    check_target(label, initial, mode, false).await
 }
 
-async fn check_inner(label: &str, initial: &str, mode: DnsMode) -> Value {
+/// The manual check of one target. With `mainland_first` (大陆访问地址), the
+/// host is first resolved the way a resolver in mainland China answers; when
+/// that resolver cannot be used, the check runs again in `mode`.
+pub async fn check_target(
+    label: &str,
+    initial: &str,
+    mode: DnsMode,
+    mainland_first: bool,
+) -> Value {
+    check_inner(&target::Network, label, initial, mode, mainland_first).await
+}
+
+async fn check_inner(
+    net: &dyn target::Connect,
+    label: &str,
+    initial: &str,
+    mode: DnsMode,
+    mainland_first: bool,
+) -> Value {
     let checked_at = Utc::now().to_rfc3339();
-    let mut url = match url::Url::parse(initial) {
-        Ok(v) => v,
-        Err(_) => return issue_result(label, &CheckIssue::InvalidUrl, &checked_at, initial),
-    };
-    for hop in 0..=3 {
-        let client = match client_for(&url, mode).await {
-            Ok(c) => c,
-            Err(e) => return issue_result(label, &e, &checked_at, url.as_str()),
-        };
-        let mut response = client.request(Method::HEAD, url.clone()).send().await;
-        if response
-            .as_ref()
-            .is_ok_and(|r| r.status() == StatusCode::METHOD_NOT_ALLOWED)
-        {
-            response = client.request(Method::GET, url.clone()).send().await;
-        }
-        let response = match response {
-            Ok(r) => r,
-            Err(e) => {
-                let (reason, message) = if e.is_timeout() {
-                    ("request_timeout", "连接网站超时，尚不能确认是否可用")
-                } else {
-                    (
-                        "transport_error",
-                        "当前电脑未能连接网站，可能与网络、证书或连接限制有关",
-                    )
-                };
-                return result(
-                    label,
-                    "unknown",
-                    reason,
-                    "connection",
-                    message,
-                    &checked_at,
-                    url.as_str(),
-                );
-            }
-        };
-        if response
-            .headers()
-            .get("cf-mitigated")
-            .and_then(|v| v.to_str().ok())
-            == Some("challenge")
-        {
-            return result(
-                label,
-                "unknown",
-                "http_challenge",
-                "response",
-                "网站要求验证码，自动检查无法确认，请在浏览器中查看",
-                &checked_at,
-                url.as_str(),
-            );
-        }
-        let status = response.status();
-        if status.is_redirection() {
-            if hop == 3 {
-                return result(
-                    label,
-                    "unknown",
-                    "redirect_limit",
-                    "redirect",
-                    "网站连续跳转次数过多，尚不能确认最终页面",
-                    &checked_at,
-                    url.as_str(),
-                );
-            }
-            let location = match response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            {
-                Some(v) => v,
-                None => {
-                    return result(
-                        label,
-                        "unknown",
-                        "redirect_missing",
-                        "redirect",
-                        "网站要求跳转，但没有提供新地址",
-                        &checked_at,
-                        url.as_str(),
-                    )
-                }
-            };
-            url = match url.join(location) {
-                Ok(v) => v,
-                Err(_) => {
-                    return result(
-                        label,
-                        "unknown",
-                        "redirect_invalid",
-                        "redirect",
-                        "网站提供的跳转地址无效",
-                        &checked_at,
-                        url.as_str(),
-                    )
-                }
-            };
-            continue;
-        }
-        let (state, reason, message) = if status.is_success() {
-            ("passed", "http_success", "当前电脑已收到网站的正常响应")
-        } else if status == StatusCode::FORBIDDEN
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::UNAUTHORIZED
-        {
-            (
-                "unknown",
-                "http_restricted",
-                "网站限制了自动检查，请在浏览器中确认",
-            )
-        } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
-            ("failed", "http_missing", "页面不存在或已移除（404/410）")
-        } else if status.is_server_error() {
-            ("failed", "http_server_error", "网站服务器报错")
-        } else {
-            (
-                "unknown",
-                "http_inconclusive",
-                "已收到网站响应，但尚不能确认页面可用",
-            )
-        };
-        return result(
-            label,
-            state,
-            reason,
-            "response",
-            message,
-            &checked_at,
-            url.as_str(),
-        );
-    }
-    result(
-        label,
-        "unknown",
-        "incomplete",
-        "connection",
-        "检查未完成",
-        &checked_at,
+    let probe = target::probe(
+        net,
         initial,
+        mainland_first,
+        target::Resolution::Fixed(mode),
     )
-}
-
-fn issue_result(label: &str, issue: &CheckIssue, checked_at: &str, url: &str) -> Value {
-    let (reason, stage, message) = issue.details();
-    result(label, "unknown", reason, stage, message, checked_at, url)
+    .await;
+    let (status, stage, message) = target::manual_outcome(&probe.kind);
+    let mut value = result(
+        label,
+        status,
+        target::reason(&probe.kind),
+        stage,
+        message,
+        &checked_at,
+        &probe.url,
+    );
+    value["dnsMode"] = json!(probe.mode.as_str());
+    value
 }
 
 fn result(
@@ -486,6 +387,152 @@ mod tests {
         ] {
             assert!(public_ip(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn proxy_ipv6_fake_range_is_virtual_and_other_unique_local_addresses_are_not() {
+        let addr = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 443);
+        for ip in [
+            "fc00::1",
+            "fc00::",
+            "fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fc00:1234::5",
+        ] {
+            assert!(virtual_address(ip.parse().unwrap()), "{ip}");
+            assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+            assert_eq!(
+                validate_addresses(&[addr(ip)]),
+                Err(CheckIssue::VirtualAddress),
+                "{ip}"
+            );
+        }
+        for ip in [
+            "fc00:4000::1",
+            "fc01::1",
+            "fd00::1",
+            "fdff::1",
+            "fbff::1",
+            "fe80::1",
+        ] {
+            assert!(!virtual_address(ip.parse().unwrap()), "{ip}");
+            assert_eq!(
+                validate_addresses(&[addr(ip)]),
+                Err(CheckIssue::NonPublicAddress),
+                "{ip}"
+            );
+        }
+        // A fake address mixed with a private one is still blocked as private.
+        assert_eq!(
+            validate_addresses(&[addr("fc00::1"), addr("fd00::1")]),
+            Err(CheckIssue::NonPublicAddress)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_check_fails_a_missing_domain_only_in_public_resolution() {
+        use target::testing::FakeNet;
+        let net = FakeNet::new("http://127.0.0.1:9");
+        net.fail(
+            "gone.example",
+            DnsMode::Public,
+            CheckIssue::PublicDnsNoSuchDomain,
+        );
+        net.fail("empty.example", DnsMode::Public, CheckIssue::DnsEmpty);
+        net.fail("empty.example", DnsMode::System, CheckIssue::DnsEmpty);
+        for host in ["gone.example", "empty.example"] {
+            let value = check_inner(
+                &net,
+                "目标网站",
+                &format!("https://{host}/a?code=Code1"),
+                DnsMode::Public,
+                false,
+            )
+            .await;
+            assert_eq!(value["status"], "failed", "{host}");
+            assert_eq!(value["reason"], "dns_unresolvable");
+            assert_eq!(value["stage"], "dns");
+            assert_eq!(value["dnsMode"], "public");
+            assert!(value["message"].as_str().unwrap().contains("访客打不开"));
+        }
+        // An empty system answer can be a local setting: still unknown.
+        let value = check_inner(
+            &net,
+            "目标网站",
+            "https://empty.example/",
+            DnsMode::System,
+            false,
+        )
+        .await;
+        assert_eq!(value["status"], "unknown");
+        assert_eq!(value["reason"], "dns_no_answer");
+    }
+
+    #[tokio::test]
+    async fn manual_check_of_a_mainland_address_asks_the_mainland_resolver_first() {
+        use target::testing::FakeNet;
+        let net = FakeNet::new("http://127.0.0.1:9");
+        net.fail(
+            "mirror.example",
+            DnsMode::Mainland,
+            CheckIssue::PublicDnsNoSuchDomain,
+        );
+        let value = check_inner(
+            &net,
+            "大陆访问地址 1",
+            "https://mirror.example/",
+            DnsMode::System,
+            true,
+        )
+        .await;
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["dnsMode"], "mainland");
+        assert_eq!(
+            net.calls(),
+            [("mirror.example".to_string(), DnsMode::Mainland)]
+        );
+        // The mainland resolver is unreachable: the mode the user asked for.
+        let net = FakeNet::new("http://127.0.0.1:9");
+        net.fail(
+            "mirror.example",
+            DnsMode::Mainland,
+            CheckIssue::PublicDnsFailed,
+        );
+        net.fail(
+            "mirror.example",
+            DnsMode::System,
+            CheckIssue::VirtualAddress,
+        );
+        let value = check_inner(
+            &net,
+            "大陆访问地址 1",
+            "https://mirror.example/",
+            DnsMode::System,
+            true,
+        )
+        .await;
+        assert_eq!(value["status"], "unknown");
+        assert_eq!(value["reason"], "virtual_dns_address");
+        assert_eq!(value["dnsMode"], "system");
+        // Official addresses keep the requested mode only.
+        let net = FakeNet::new("http://127.0.0.1:9");
+        net.fail(
+            "www.example.org",
+            DnsMode::Public,
+            CheckIssue::PublicDnsTimeout,
+        );
+        let value = check_inner(
+            &net,
+            "官网链接",
+            "https://www.example.org/",
+            DnsMode::Public,
+            false,
+        )
+        .await;
+        assert_eq!(value["reason"], "public_dns_timeout");
+        assert_eq!(
+            net.calls(),
+            [("www.example.org".to_string(), DnsMode::Public)]
+        );
     }
 
     #[tokio::test]

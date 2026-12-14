@@ -352,6 +352,7 @@ describe("processBatchDomain after a new placeholder record", () => {
   it.each([
     ["dns_no_answer", "暂时无法检查此路径：没有查询到网站的 IP 地址，尚未连接网站"],
     ["public_dns_invalid_response", "暂时无法检查此路径：公共 DNS 返回的信息不完整或不匹配，已停止检测，尚未连接网站"],
+    ["public_dns_no_such_domain", "暂时无法检查此路径：公共 DNS 查不到这个域名（域名不存在或解析已撤掉），尚未连接网站"],
   ])("waits for the record to show up when the lookup says %s, then reports the certificate wait", async (reason, message) => {
     const backend = scripted({
       prepare_domain: [dnsError("example.org"), noAddress("example.org", reason, message)],
