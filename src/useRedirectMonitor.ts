@@ -79,7 +79,8 @@ function domainIdentity(domain?:Domain) {
 // "missing in the cloud" alert does not stay until the next round. Each change causes one check.
 function poolIdentity(pool:Pool|undefined, pendingActions:State['pendingActions']) {
   return pool && [pool.updated,pool.official,pool.candidates.filter(item => item.enabled).map(item => [item.id,item.prefix,item.suffix]),
-    (pool.syncStatus || []).map(item => [item.accountId,item.status]),
+    // Sorted: a recovery may move an account's entry to the end without changing anything.
+    (pool.syncStatus || []).map(item => [item.accountId,item.status]).sort((left,right) => left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : left[1] < right[1] ? -1 : left[1] > right[1] ? 1 : 0),
     (pendingActions || []).some(action => action.kind === 'resume_pool_sync' && action.poolId === pool.id)];
 }
 function linkIdentity(link:Link, domain:unknown, pool:unknown) {
@@ -140,6 +141,8 @@ const defaultCheck:CheckFn = (domainId,slug,fresh) =>
 /** What one result says about one place of a link: its redirect or one target address. */
 type Observation = Pick<MonitorFault,'signature'|'part'|'issue'|'message'|'reason'> & {status:RedirectCheck['status']};
 const rank = {passed:0,unknown:1,failed:2} as const;
+/** What the backend reports for an official link it could not confirm either way; it comes as `passed`. */
+const OFFICIAL_UNCONFIRMED = 'official_unconfirmed';
 /**
  * Splits a result into its places. `whole` means nothing was checked (the call failed, the
  * report was invalid, the domain is missing). Older backends without `redirectStatus` or
@@ -330,8 +333,12 @@ export function useRedirectMonitor({state,paused,ready,check = defaultCheck}:Opt
     let anyUnchecked = whole;
     for (const item of items.values()) {
       const old = earlier.find(fault => fault.signature === item.signature);
-      if (item.status === 'passed') continue;
-      if (item.status === 'unknown') {
+      // The official link answered "could not confirm" (often unreachable from mainland networks):
+      // ignored as long as nothing was found there, but it does not clear a problem already seen
+      // at it. That one stays, unchecked, until the official link really opens.
+      const unconfirmed = item.status === 'passed' && item.reason === OFFICIAL_UNCONFIRMED && !!old;
+      if (item.status === 'passed' && !unconfirmed) continue;
+      if (item.status === 'unknown' || unconfirmed) {
         anyUnchecked = true;
         unchecked.add(item.signature);
         if (old) faults.push({...old,active:false});

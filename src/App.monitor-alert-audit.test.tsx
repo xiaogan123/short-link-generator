@@ -6,6 +6,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import App from './App';
 import {groupAlerts,useMonitorAlertPopup} from './MonitorAlert';
 import rustReports from './__fixtures__/monitor-rust-reports.json';
+import officialReports from './__fixtures__/monitor-rust-reports-official.json';
 import {CONFIRM_RETRY_MS,MONITOR_INTERVAL_MS,UNKNOWN_RETRY_MS,useRedirectMonitor,type MonitorAlert} from './useRedirectMonitor';
 import type {RedirectCheck,RedirectTargetCheck,State} from './types';
 
@@ -668,4 +669,101 @@ it.each([true,false])('Rust reports (ids %s): the primary answering 404 and 5xx 
   expect(result.current.popup.shown).toHaveLength(1);
   await until(2*HOUR);
   expect(check).toHaveBeenCalledTimes(2);
+});
+
+// ---- The official link "could not confirm" (`passed` + `official_unconfirmed`, from the Rust
+// backend; the reviewer's third pass). With nothing found there before it is ignored; with a
+// problem already seen there it neither clears nor resets that problem. ----
+
+const officialState:State={...rustState,pools:[{...rustState.pools![0],candidates:[rustState.pools![0].candidates[0]]}]};
+const official=(name:keyof typeof officialReports)=>structuredClone(officialReports[name]) as RedirectCheck;
+const officialFault=(result:{current:{monitor:ReturnType<typeof useRedirectMonitor>}})=>result.current.monitor.getRecord(rustLink)?.faults?.find(fault=>fault.signature==='target:official');
+
+it('H1: 404 at 0 s, nothing answered at 60 s, 404 again at 90 s: confirmed and shown at 90 s',async()=>{
+  // 0 s official 404; 60 s a network blip (redirect unknown, official "could not confirm");
+  // 90 s back online, official 404 again; 150 s official times out, the mirror opens.
+  const {result,check}=startHook([official('pfp'),official('uiu'),official('pfp'),official('pip'),official('ppp')],{state:officialState});
+  await until(1_000);
+  expect(rustPhase(result)).toBe('pending');
+  await until(62_000);
+  expect(check).toHaveBeenCalledTimes(2);
+  // The first 404 is kept, waiting for its retried recheck.
+  expect(rustPhase(result)).toBe('pending');
+  expect(officialFault(result)).toMatchObject({confirmed:false,firstFailedAt:expect.any(Number)});
+  await until(90_000);
+  act(()=>window.dispatchEvent(new Event('online')));
+  await until(91_500);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(rustPhase(result)).toBe('alert');
+  expect(groupAlerts(result.current.popup.shown!).rows.map(row=>row.text)).toEqual(['P 的官网链接 example.org 打开后显示页面不存在']);
+  act(()=>result.current.popup.close());
+  // 150 s: the official link only "could not confirm": still unresolved, not 未发现问题.
+  await until(150_000);
+  act(()=>result.current.monitor.runNow());
+  await until(152_000);
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(rustPhase(result)).toBe('attention');
+  expect(result.current.monitor.summary.unresolved).toBe(1);
+  expect(officialFault(result)).toMatchObject({confirmed:true,active:false});
+  expect(result.current.monitor.resultStatus).toBe('attention');
+  expect(localStorage.getItem('redirect-monitor-enabled-completed-at-v2')).toBeNull();
+  // Retried five minutes later: the official link really opens, and only now it has recovered.
+  await until(152_000+UNKNOWN_RETRY_MS[0]+2_000);
+  expect(check).toHaveBeenCalledTimes(5);
+  expect(rustPhase(result)).toBe('healthy');
+  expect(result.current.monitor.unresolved).toHaveLength(0);
+});
+
+it('H1: after a confirmed official failure, a whole round where only the official link times out keeps it and writes no completion',async()=>{
+  const {result,check}=startHook([official('pfp'),official('pfp'),official('pip'),official('pip'),official('pip'),official('pip'),official('ppp')],{state:officialState});
+  await until(62_000);
+  expect(rustPhase(result)).toBe('alert');
+  act(()=>result.current.popup.close());
+  // The next round: everything passes except that the official link could not be confirmed.
+  await until(12*HOUR+3*60_000);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(rustPhase(result)).toBe('attention');
+  expect(result.current.monitor.summary).toEqual({alert:0,unresolved:1,attention:0});
+  expect(result.current.monitor.resultStatus).toBe('attention');
+  expect(localStorage.getItem('redirect-monitor-enabled-completed-at-v2')).toBeNull();
+  // Its three retries cannot confirm it either: still kept, nothing written, no new window.
+  await until(12*HOUR+3*60_000+(5+15+60)*60_000+10_000);
+  expect(check).toHaveBeenCalledTimes(6);
+  expect(officialFault(result)).toMatchObject({confirmed:true});
+  expect(localStorage.getItem('redirect-monitor-enabled-completed-at-v2')).toBeNull();
+  expect(result.current.popup.shown).toBeNull();
+  // A manual round where it really opens: recovered, and the round is recorded as healthy.
+  act(()=>result.current.monitor.runNow());
+  await until(12*HOUR+3*60_000+(5+15+60)*60_000+15_000);
+  expect(check).toHaveBeenCalledTimes(7);
+  expect(rustPhase(result)).toBe('healthy');
+  expect(localStorage.getItem('redirect-monitor-enabled-completed-at-v2')).not.toBeNull();
+});
+
+it('H1: with nothing found at the official link, "could not confirm" is ignored',async()=>{
+  const {result}=startHook([official('pip')],{state:officialState});
+  await until(1_500);
+  expect(rustPhase(result)).toBe('healthy');
+  expect(result.current.monitor.summary).toEqual({alert:0,unresolved:0,attention:0});
+  expect(localStorage.getItem('redirect-monitor-enabled-completed-at-v2')).not.toBeNull();
+});
+
+it('H2: the same sync status listed in another order does not check the links again',async()=>{
+  const status=['a','b'].map(accountId=>({accountId,status:'synced',message:'已同步'}));
+  const withOrder=(reversed:boolean):State=>({...data,pools:[{...pool,accountIds:['a','b'],syncStatus:reversed?[...status].reverse():status}]});
+  const {result,rerender,check}=startHook(Array.from({length:10},()=>'dns'),{state:withOrder(false)});
+  await until(62_000);
+  expect(result.current.popup.shown).toHaveLength(1);
+  act(()=>result.current.popup.close());
+  rerender({blocked:false,state:withOrder(true)});
+  await until(10*60_000);
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(phase(result)).toBe('alert');
+  expect(result.current.popup.shown).toBeNull();
+  await vi.dynamicImportSettled();
+  expect(windowApi.requestUserAttention).toHaveBeenCalledTimes(1);
+  // A real change of a status still checks them again.
+  rerender({blocked:false,state:{...withOrder(true),pools:[{...pool,accountIds:['a','b'],syncStatus:[{...status[1],status:'unsynced'},status[0]]}]}});
+  await until(10*60_000+2_000);
+  expect(check).toHaveBeenCalledTimes(3);
 });

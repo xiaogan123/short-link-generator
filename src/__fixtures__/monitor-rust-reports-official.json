@@ -1,0 +1,146 @@
+{
+ "pfp": {
+  "checkedAt": "2026-12-14T16:42:17.249367+00:00",
+  "dnsMode": "system",
+  "message": "官网链接 example.org 打开后显示页面不存在，中国大陆以外的访客点这条短链会看到出错的页面。请到「平台地址」页检查「P」的官网链接。",
+  "part": "target",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "http_missing",
+  "redirectReason": null,
+  "redirectStatus": "passed",
+  "status": "failed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "id": "official",
+    "label": "官网链接",
+    "message": "官网链接 example.org 打开后显示页面不存在，中国大陆以外的访客点这条短链会看到出错的页面。请到「平台地址」页检查「P」的官网链接。",
+    "primary": true,
+    "reason": "http_missing",
+    "role": "official",
+    "status": "failed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "id": "candidate:one",
+    "label": "大陆访问地址",
+    "message": "大陆访问地址 example.com 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   }
+  ]
+ },
+ "uiu": {
+  "checkedAt": "2026-12-14T16:42:17.249647+00:00",
+  "dnsMode": "system",
+  "message": "timeout",
+  "part": "redirect",
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "timeout",
+  "redirectReason": "timeout",
+  "redirectStatus": "unknown",
+  "status": "unknown",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "id": "official",
+    "label": "官网链接",
+    "message": "官网链接 example.org 这次没能确认能不能打开（连接超时）。在中国大陆的网络里官网常常连不上，这一项不计入结果。",
+    "primary": true,
+    "reason": "official_unconfirmed",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "id": "candidate:one",
+    "label": "大陆访问地址",
+    "message": "大陆访问地址 example.com 这次没能确认能不能打开（连接超时），过一会儿会再查。",
+    "primary": true,
+    "reason": "request_timeout",
+    "role": "mainland",
+    "status": "unknown"
+   }
+  ]
+ },
+ "pip": {
+  "checkedAt": "2026-12-14T16:42:17.249271+00:00",
+  "dnsMode": "system",
+  "message": "短链接跳转与本地配置一致，目标地址没有发现打不开的情况",
+  "part": null,
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "location_match",
+  "redirectReason": null,
+  "redirectStatus": "passed",
+  "status": "passed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "id": "official",
+    "label": "官网链接",
+    "message": "官网链接 example.org 这次没能确认能不能打开（连接超时）。在中国大陆的网络里官网常常连不上，这一项不计入结果。",
+    "primary": true,
+    "reason": "official_unconfirmed",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "id": "candidate:one",
+    "label": "大陆访问地址",
+    "message": "大陆访问地址 example.com 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   }
+  ]
+ },
+ "ppp": {
+  "checkedAt": "2026-12-14T16:42:17.248294+00:00",
+  "dnsMode": "system",
+  "message": "短链接跳转与本地配置一致，目标地址没有发现打不开的情况",
+  "part": null,
+  "poolId": "p",
+  "poolName": "P",
+  "reason": "location_match",
+  "redirectReason": null,
+  "redirectStatus": "passed",
+  "status": "passed",
+  "targets": [
+   {
+    "dnsMode": "system",
+    "host": "example.org",
+    "id": "official",
+    "label": "官网链接",
+    "message": "官网链接 example.org 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "official",
+    "status": "passed"
+   },
+   {
+    "dnsMode": "mainland",
+    "host": "example.com",
+    "id": "candidate:one",
+    "label": "大陆访问地址",
+    "message": "大陆访问地址 example.com 能正常打开。",
+    "primary": true,
+    "reason": "http_success",
+    "role": "mainland",
+    "status": "passed"
+   }
+  ]
+ }
+}

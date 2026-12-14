@@ -346,6 +346,32 @@ describe("processBatchDomain", () => {
   });
 });
 
+describe("revived links after adding", () => {
+  const revived = (host: string): State => ({ ...state([host]), pendingOperations: [`添加域名 ${host} (j-1)：云端还留着这个主机名以前的 2 条短链接，现在重新生效了，本机列表里还看不到。请到该账户的「管理账户」点「从 Cloudflare 找回配置」把它们找回来`] });
+  it("adds the domain and says that its earlier short links work again", async () => {
+    const backend = scripted({ prepare_domain: [ready("example.com")], apply_plan: [revived("example.com")] });
+    const outcome = await processBatchDomain("example.com", options(backend.call));
+    expect(outcome).toEqual({ phase: "added", reason: "云端还留着这个域名以前的 2 条短链接，现在访客又能打开它们了，本机列表里还看不到。请到这个账户的「管理账户」点「从 Cloudflare 找回配置」把它们找回来。" });
+  });
+  it("writes it in the row and in the summary of the dialog", async () => {
+    control.handler = (action, payload) => {
+      if (action === "prepare_domain") return ready(String(payload.input), `p-${String(payload.input)}`);
+      if (action === "apply_plan") return payload.planId === "p-example.com" ? revived("example.com") : state(["example.com", "example.org"]);
+      throw new Error(`Unexpected ${action}`);
+    };
+    const { dialog } = renderBatch();
+    fireEvent.click(within(dialog).getByRole("button", { name: "全选" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "开始添加（2 个）" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认开始" }));
+    const summary = await within(dialog).findByText(/已接入 2 个、跳过 0 个、失败 0 个/);
+    expect(summary.textContent).toContain("其中 1 个域名接好后，云端留着的以前的短链接又能打开了，本机还看不到，请照那一行写的去找回。");
+    expect(summary.closest(".domain-feedback")?.classList.contains("warning")).toBe(true);
+    const rows = within(within(dialog).getByRole("list", { name: "处理结果" })).getAllByRole("listitem");
+    expect(rows[0].textContent).toContain("已接入云端还留着这个域名以前的 2 条短链接");
+    expect(rows[1].textContent).toBe("example.org已接入");
+  });
+});
+
 describe("processBatchDomain after a new placeholder record", () => {
   const noAddress = (host: string, reason: string, message: string) =>
     blocked(host, [{ label: "短链接目录", ok: false, level: "error", reason, message }]);

@@ -57,6 +57,7 @@ import type {
 import "./styles.css";
 import Dialog, { useOpenDialogCount } from "./Dialog";
 import MonitorAlertDialog, { useMonitorAlertPopup } from "./MonitorAlert";
+import { revivedLinkCount } from "./revivedLinks";
 import LinkEditor, { type LinkDraft } from "./LinkEditor";
 import { FieldError, fieldProps, focusFirstError, type FieldErrors } from "./FormFeedback";
 import Pools from "./Pools";
@@ -299,6 +300,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [domainSuccessId, setDomainSuccessId] = useState("");
+  // A domain added again whose earlier short links in the cloud work again: shown until dismissed.
+  const [revivedLinks, setRevivedLinks] = useState<{host:string;count:number;accountId:string}|null>(null);
   const [search, setSearch] = useState("");
   const [domainSearch, setDomainSearch] = useState("");
   const [accountSearch, setAccountSearch] = useState("");
@@ -921,7 +924,14 @@ export default function App() {
           setStatsPlanAccountId("");
         }
         if (appliedKind === "add_domain") {
-          setDomainSuccessId(next.domains.find((domain) => domain.host === addedHost)?.id || "");
+          const added = next.domains.find((domain) => domain.host === addedHost);
+          setDomainSuccessId(added?.id || "");
+          const revived = revivedLinkCount(next.pendingOperations, addedHost);
+          // Instead of the plain success notice, which would vanish after a few seconds.
+          if (revived) {
+            setNotice("");
+            setRevivedLinks({host:addedHost,count:revived,accountId:added?.accountId || ""});
+          }
         }
         setPoolHealth({});
         if (appliedKind === "save_pool") setPoolSavedRevision((n) => n + 1);
@@ -4545,6 +4555,30 @@ export default function App() {
           </div>
         </Dialog>
       )}
+      {revivedLinks && (() => {
+        const account = state.accounts.find((item) => item.id === revivedLinks.accountId);
+        return (
+          <Dialog
+            title="域名已接入，但有旧短链接重新生效了"
+            onClose={() => setRevivedLinks(null)}
+            footer={<>
+              <button type="button" className={account ? "button ghost" : "button primary"} data-autofocus={account ? undefined : true} onClick={() => setRevivedLinks(null)}>知道了</button>
+              {account && (
+                <button type="button" className="button primary" data-autofocus onClick={() => {
+                  setRevivedLinks(null);
+                  protectionReadSequence.current += 1;
+                  setProtectionRead(null);
+                  setManageAccount(account);
+                }}>去找回</button>
+              )}
+            </>}
+          >
+            <p className="modal-paragraph">云端还留着 {revivedLinks.host} 以前的 {revivedLinks.count} 条短链接。这个域名接好以后，访客又能打开它们了。</p>
+            <p className="modal-paragraph">这些短链接在本机的列表里还看不到，所以自动巡检也查不到它们。</p>
+            <p className="modal-paragraph">{account ? `请到账户「${account.label}」的「管理账户」，点「从 Cloudflare 找回配置」，把它们找回本机。` : "请到这个域名所在账户的「管理账户」，点「从 Cloudflare 找回配置」，把它们找回本机。"}找回后不想要的，可以在短链接列表里删掉。这条提醒也记在「查看待处理记录」里。</p>
+          </Dialog>
+        );
+      })()}
       {monitorAlert.shown && (
         <MonitorAlertDialog
           alerts={monitorAlert.shown}

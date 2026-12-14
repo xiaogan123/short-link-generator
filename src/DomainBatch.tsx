@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { MagnifyingGlass } from "@phosphor-icons/react";
 import Dialog from "./Dialog";
 import { dispatch, errorMessage } from "./bridge";
+import { revivedBatchReason, revivedLinkCount } from "./revivedLinks";
 import { validatePrefix } from "./validators";
 import { FieldError, fieldProps, focusFirstError } from "./FormFeedback";
 import "./DomainBatch.css";
@@ -26,7 +27,8 @@ export type BatchPhase = "waiting" | "checking" | "dns" | "applying" | "added" |
  * (saved credential on this computer, or Cloudflare refusing the token); the next
  * domain of the same account would only repeat it.
  */
-export type BatchOutcome = { phase: "added" } | { phase: "skipped" | "failed"; reason: string; authorization?: boolean };
+/** `reason` on "added": earlier short links of this domain in the cloud work again (see revivedLinks.ts). */
+export type BatchOutcome = { phase: "added"; reason?: string } | { phase: "skipped" | "failed"; reason: string; authorization?: boolean };
 export type BatchCall = <T>(action: Action, payload: Record<string, unknown>) => Promise<T>;
 /** Shared by every domain of one batch: once switched to public DNS, later domains start there. */
 export type BatchNetwork = { mode: "system" | "public" };
@@ -205,7 +207,8 @@ export async function processBatchDomain(host: string, options: BatchOptions): P
         const next = await call<State>("apply_plan", { planId: plan.id });
         options.onState?.(next);
         options.onAdded?.({ host, prefix: options.prefix, accountId: options.accountId, dnsMode: options.network.mode });
-        return { phase: "added" };
+        const revived = revivedLinkCount(next?.pendingOperations, host);
+        return revived ? { phase: "added", reason: revivedBatchReason(revived) } : { phase: "added" };
       } catch (error) {
         const message = errorMessage(error);
         // Only a network-only review keeps the plan; the same plan id may be confirmed again.
@@ -328,7 +331,7 @@ export async function runDomainBatch(
       ...options,
       onPhase: (phase) => options.onUpdate(host, phase),
     });
-    options.onUpdate(host, outcome.phase, outcome.phase === "added" ? undefined : outcome.reason);
+    options.onUpdate(host, outcome.phase, outcome.reason);
     authorizationFailures = outcome.phase === "failed" && outcome.authorization ? authorizationFailures + 1 : 0;
     if (authorizationFailures >= AUTHORIZATION_FAILURES_BEFORE_STOP && index < hosts.length - 1)
       return { authorizationStopped: true };
@@ -511,6 +514,7 @@ export default function DomainBatch({ accounts, domains, initialDnsMode, begin, 
 
   const counts = {
     added: rows.filter((row) => row.phase === "added").length,
+    revived: rows.filter((row) => row.phase === "added" && row.reason).length,
     skipped: rows.filter((row) => row.phase === "skipped").length,
     failed: rows.filter((row) => row.phase === "failed").length,
     stopped: rows.filter((row) => row.phase === "stopped").length,
@@ -528,10 +532,11 @@ export default function DomainBatch({ accounts, domains, initialDnsMode, begin, 
       </span>
     </div>
   ) : step === "done" ? (
-    <div role="status" className={`domain-feedback ${counts.failed ? "warning" : "success"}`}>
+    <div role="status" className={`domain-feedback ${counts.failed || counts.revived ? "warning" : "success"}`}>
       <span>
         已接入 {counts.added} 个、跳过 {counts.skipped} 个、失败 {counts.failed} 个
         {counts.stopped ? `，还有 ${counts.stopped} 个因为停止没有处理` : ""}。
+        {counts.revived ? `其中 ${counts.revived} 个域名接好后，云端留着的以前的短链接又能打开了，本机还看不到，请照那一行写的去找回。` : ""}
         {authorizationStopped
           // The dialog is modal: only a fix that needs no other page (a keychain prompt) can be
           // followed by 继续; a token problem means closing it. The select step never lists added hosts.

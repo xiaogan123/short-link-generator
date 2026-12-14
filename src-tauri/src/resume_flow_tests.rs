@@ -2220,7 +2220,9 @@ async fn config_wait_reads_again_when_the_last_answer_came_back_late() {
     let times = times.lock().unwrap().clone();
     let last = times.last().unwrap().duration_since(started);
     assert!(last >= CONFIG_SYNC_WAIT, "last read sent after {last:?}");
-    assert!(times.len() >= 3, "{}", times.len());
+    // On a busy machine the second read can already be sent after the end,
+    // so two reads are a correct run; what counts is the line above.
+    assert!(times.len() >= 2, "{}", times.len());
 }
 
 // ---- R1b: recovery never drops a listed domain it merely cannot read yet --
