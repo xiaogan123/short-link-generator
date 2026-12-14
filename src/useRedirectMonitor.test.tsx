@@ -1,6 +1,6 @@
 import {act,cleanup,renderHook} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {BUSY_BACKOFF_MS,CONFIRM_DELAY_MS,MONITOR_INTERVAL_MS,STALE_AFTER_MS,monitorIdentity,useRedirectMonitor} from './useRedirectMonitor';
+import {BUSY_BACKOFF_MS,CONFIRM_DELAY_MS,CONFIRM_RETRY_MS,MONITOR_INTERVAL_MS,STALE_AFTER_MS,monitorIdentity,useRedirectMonitor} from './useRedirectMonitor';
 import type {RedirectCheck,State} from './types';
 
 const base:State = {accounts:[],domains:[{id:'d',accountId:'a',zoneId:'z',host:'go.example.com',prefix:'r',routeId:'route'}],links:[{domainId:'d',slug:'one',cnUrl:'https://example.com/a',defaultUrl:'https://example.org/b',updated:'u1'}],pools:[],pendingOperations:[],pendingActions:[]};
@@ -26,16 +26,17 @@ it('defaults off, checks once on enable, then repeats after 12 hours without ove
   expect(check).toHaveBeenCalledTimes(2);
 });
 
-it('confirms a definite failure about a minute later; an unknown breaks the streak and later pass recovers',async()=>{
-  const check=vi.fn().mockResolvedValueOnce(report('failed')).mockResolvedValueOnce(report('unknown')).mockResolvedValueOnce(report('failed')).mockResolvedValueOnce(report('failed')).mockResolvedValueOnce(report('passed'));
+it('confirms a definite failure about a minute later; a recheck that could not finish is tried again a minute later, and a later pass recovers',async()=>{
+  const check=vi.fn().mockResolvedValueOnce(report('failed')).mockResolvedValueOnce(report('unknown')).mockResolvedValueOnce(report('failed')).mockResolvedValueOnce(report('passed'));
   const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   act(()=>result.current.setEnabled(true)); await tick();
   expect(result.current.getRecord(base.links[0])?.phase).toBe('pending');
   await tick(CONFIRM_DELAY_MS);
-  expect(result.current.getRecord(base.links[0])?.phase).toBe('attention');
-  act(()=>result.current.runNow()); await tick();
+  expect(check).toHaveBeenCalledTimes(2);
+  // Not checked: still waiting for the recheck, not confirmed and not dropped.
   expect(result.current.getRecord(base.links[0])?.phase).toBe('pending');
-  await tick(CONFIRM_DELAY_MS);
+  await tick(CONFIRM_RETRY_MS[0]);
+  expect(check).toHaveBeenCalledTimes(3);
   expect(result.current.getRecord(base.links[0])?.phase).toBe('alert');
   act(()=>result.current.runNow()); await tick();
   expect(result.current.getRecord(base.links[0])?.phase).toBe('healthy');
@@ -130,7 +131,7 @@ it('retains a confirmed alert through unknown and another failure until passed',
   act(()=>result.current.setEnabled(true));await tick(CONFIRM_DELAY_MS);
   expect(result.current.getRecord(base.links[0])?.phase).toBe('alert');
   act(()=>result.current.runNow());await tick();
-  expect(result.current.getRecord(base.links[0])).toMatchObject({phase:'attention',unresolvedAlert:true,failures:0});
+  expect(result.current.getRecord(base.links[0])).toMatchObject({phase:'attention',unresolvedAlert:true});
   expect(result.current.summary).toEqual({alert:0,unresolved:1,attention:0});
   act(()=>result.current.runNow());await tick();
   expect(result.current.getRecord(base.links[0])).toMatchObject({phase:'alert',unresolvedAlert:true});
@@ -216,12 +217,12 @@ it('remembers a healthy completion across restart and waits the full 12 hours',a
   expect(check).toHaveBeenCalledTimes(1);
   await tick(60_000);
   expect(check).toHaveBeenCalledTimes(2);
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBe('2026-10-17T12:00:00.000Z');
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBe('2026-10-17T12:00:00.000Z');
 });
 
 it('catches up only once after several closed days and retains manual run',async()=>{
   localStorage.setItem('redirect-monitor-preview-enabled','true');
-  localStorage.setItem('redirect-monitor-preview-enabled-completed-at','2026-10-10T00:00:00.000Z');
+  localStorage.setItem('redirect-monitor-preview-enabled-completed-at-v2','2026-10-10T00:00:00.000Z');
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   await tick();
@@ -234,7 +235,7 @@ it('catches up only once after several closed days and retains manual run',async
 
 it.each(['not-a-date','2027-01-01T00:00:00Z'])('ignores invalid or future saved completion: %s',async value=>{
   localStorage.setItem('redirect-monitor-preview-enabled','true');
-  localStorage.setItem('redirect-monitor-preview-enabled-completed-at',value);
+  localStorage.setItem('redirect-monitor-preview-enabled-completed-at-v2',value);
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));await tick();
   expect(check).toHaveBeenCalledTimes(1);
@@ -245,7 +246,7 @@ it('does not delay rechecking unresolved results after restarting or persist rep
   const first=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   act(()=>first.result.current.setEnabled(true));await tick(CONFIRM_DELAY_MS);
   expect(first.result.current.getRecord(base.links[0])?.phase).toBe('alert');
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
   first.unmount();
   renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));await tick();
   expect(check).toHaveBeenCalledTimes(3);
@@ -260,7 +261,7 @@ it('does not save an interrupted cycle as completed',async()=>{
   act(()=>first.result.current.setEnabled(false));
   await act(async()=>finish(report('passed')));
   expect(first.result.current.lastCompletion).toBeNull();
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
 });
 
 
@@ -270,13 +271,13 @@ it('does not reuse an earlier healthy result when a later cycle is busy',async()
     .mockImplementation(()=>Promise.resolve(report('failed')));
   const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   act(()=>result.current.setEnabled(true));await tick();
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).not.toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).not.toBeNull();
   act(()=>result.current.runNow());await tick();
   expect(result.current.getRecord(base.links[0])?.phase).toBe('healthy');
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
   await tick(CONFIRM_DELAY_MS*2);
   expect(result.current.getRecord(base.links[0])?.phase).toBe('alert');
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
 });
 
 it.each(['paused','offline'])('retries after the last in-flight check completes while %s',async blocker=>{
@@ -290,7 +291,7 @@ it.each(['paused','offline'])('retries after the last in-flight check completes 
   else online.mockReturnValue(false);
   await act(async()=>finish(report('passed')));
   expect(result.current.lastCompletion).toBeNull();
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
   if(blocker==='paused') rerender({paused:false});
   else {online.mockReturnValue(true);act(()=>window.dispatchEvent(new Event('online')));}
   await tick();
@@ -341,7 +342,7 @@ it('does not complete an empty round and checks the first added link promptly',a
   const {result,rerender}=renderHook(({state})=>useRedirectMonitor({state,paused:false,ready:true,check}),{initialProps:{state:{...base,links:[]} as State}});
   act(()=>result.current.setEnabled(true));await tick();
   expect(result.current.lastCompletion).toBeNull();
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
   rerender({state:base});await tick();
   expect(check).toHaveBeenCalledTimes(1);
   expect(result.current.lastCompletion).not.toBeNull();
@@ -359,7 +360,7 @@ it('checks only changed or added identities without postponing the regular full 
   expect(check.mock.calls).toHaveLength(3);
   expect(check).toHaveBeenLastCalledWith('d','one');
   expect(result.current.lastCompletion).toBe(fullCompletion);
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
   await tick(6*60*60_000+60_000);
   expect(check).toHaveBeenCalledTimes(5);
 });
@@ -400,7 +401,7 @@ it('holds incremental checks while offline or paused and removes deleted queued 
 
 it('hydrates the initial workspace without treating every existing link as a new addition',async()=>{
   localStorage.setItem('redirect-monitor-preview-enabled','true');
-  localStorage.setItem('redirect-monitor-preview-enabled-completed-at','2026-10-17T00:00:00Z');
+  localStorage.setItem('redirect-monitor-preview-enabled-completed-at-v2','2026-10-17T00:00:00Z');
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   const {rerender}=renderHook(({state,ready})=>useRedirectMonitor({state,paused:false,ready,check}),{initialProps:{state:{...base,links:[]} as State,ready:false}});
   rerender({state:base,ready:true});await tick();
@@ -439,14 +440,14 @@ it('does not reuse success after busy or unknown, and recovers after a pass',asy
 
 it('restores only a saved success and marks it stale or future-dated safely',async()=>{
   localStorage.setItem('redirect-monitor-preview-enabled','true');
-  localStorage.setItem('redirect-monitor-preview-enabled-completed-at',new Date().toISOString());
+  localStorage.setItem('redirect-monitor-preview-enabled-completed-at-v2',new Date().toISOString());
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   const first=renderHook(()=>useRedirectMonitor({state:base,paused:true,ready:true,check}));
   expect(first.result.current.resultStatus).toBe('healthy');
   await tick(STALE_AFTER_MS+60_000);
   expect(first.result.current.resultStatus).toBe('stale');
   first.unmount();
-  localStorage.setItem('redirect-monitor-preview-enabled-completed-at','2027-01-01T00:00:00Z');
+  localStorage.setItem('redirect-monitor-preview-enabled-completed-at-v2','2027-01-01T00:00:00Z');
   const second=renderHook(()=>useRedirectMonitor({state:base,paused:true,ready:true,check}));
   expect(second.result.current.resultStatus).toBe('unverified');
 });
@@ -469,7 +470,7 @@ it('does not persist a pass whose check time is in the future',async()=>{
   const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   act(()=>result.current.setEnabled(true));await tick();
   expect(result.current.resultStatus).toBe('stale');
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
 });
 
 it('becomes healthy after a changed link replaces an obsolete first-round response',async()=>{
@@ -499,7 +500,7 @@ it('becomes healthy when an unchecked link is removed during the first round',as
   expect(result.current.pendingChanges).toBe(0);
   expect(result.current.resultStatus).toBe('healthy');
   expect(result.current.lastCompletion).toBeNull();
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).toBeNull();
 });
 
 it('does not fill an interrupted new round with old healthy records after an edit',async()=>{
@@ -552,7 +553,7 @@ it('keeps busy links in the round, backs off 1, 3 and 10 minutes, and completes 
   expect(result.current.waitingForBackend).toBe(false);
   expect(result.current.lastCompletion).not.toBeNull();
   expect(result.current.resultStatus).toBe('healthy');
-  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at')).not.toBeNull();
+  expect(localStorage.getItem('redirect-monitor-preview-enabled-completed-at-v2')).not.toBeNull();
   // The round waited 14 minutes in total; the next one counts 12 hours from its start.
   const next=Date.parse(result.current.nextCheckAt!)-Date.now();
   const waited=BUSY_BACKOFF_MS.reduce((sum,value)=>sum+value,0);
@@ -608,7 +609,7 @@ it('resumes an interrupted full round from where it stopped instead of starting 
 it('marks a restored healthy result as the previous run until this session checks again',async()=>{
   const saved='2026-10-16T18:00:00.000Z';
   localStorage.setItem('redirect-monitor-preview-enabled','true');
-  localStorage.setItem('redirect-monitor-preview-enabled-completed-at',saved);
+  localStorage.setItem('redirect-monitor-preview-enabled-completed-at-v2',saved);
   const check=vi.fn(()=>Promise.resolve(report('passed')));
   const {result}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
   await tick();
@@ -711,13 +712,15 @@ it('accepts mainland lookups and the new report fields, and rejects malformed on
     {...good,targets:[{role:'other',label:'x',host:'h',status:'passed',reason:'r',message:'m',dnsMode:'system'}]},
     {...good,targets:[{role:'mainland',label:'x',host:7,status:'passed',reason:'r',message:'m',dnsMode:'system'}]},
     {...good,poolName:5},
+    {...good,targets:[{role:'mainland',label:'x',host:'h',status:'passed',reason:'r',message:'m',dnsMode:'mainland',primary:'yes'}]},
   ];
-  for(const value of [good,...bad]){
+  const withPrimary:RedirectCheck={...good,targets:[{role:'mainland',label:'x',host:'h',status:'passed',reason:'r',message:'m',dnsMode:'mainland',primary:false},{role:'official',label:'y',host:'o',status:'passed',reason:'r',message:'m',dnsMode:'system',primary:true}]};
+  for(const value of [good,withPrimary,...bad]){
     const check=vi.fn().mockResolvedValue(value);
     const {result,unmount}=renderHook(()=>useRedirectMonitor({state:base,paused:false,ready:true,check}));
     act(()=>result.current.setEnabled(true)); await tick();
     const record=result.current.getRecord(base.links[0])!;
-    if(value===good){expect(record.phase).toBe('healthy');expect(record.dnsMode).toBe('mainland');}
+    if(value===good||value===withPrimary){expect(record.phase).toBe('healthy');expect(record.dnsMode).toBe('mainland');}
     else {expect(record.phase).toBe('attention');expect(record.message).toBe('巡检返回内容无效。');}
     act(()=>result.current.setEnabled(false));
     unmount();

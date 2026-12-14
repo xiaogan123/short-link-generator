@@ -889,19 +889,41 @@ fn valid_cleanup_metadata(key: &str, raw: &str) -> bool {
 }
 
 /// A platform address copy may be removed by account cleanup only when its ID
-/// is valid, its value is a readable copy, and the same pool still exists in
-/// the local pool library (so the definition is not lost).
-fn valid_cleanup_pool_copy(pool_id: &str, raw: &str, local: &[Pool]) -> bool {
-    if !pools::valid_id(pool_id) || raw.len() > 262_144 {
-        return false;
-    }
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return false;
+/// is valid, its value is a readable copy, and the local pool library holds
+/// exactly the same definition (content and revision), so nothing unique is
+/// lost: another computer may have saved a newer one this computer has not
+/// seen. `Err` is the refusal text; `resumed` is true when an earlier run of
+/// this cleanup already deleted the Worker.
+fn cleanup_pool_copy_check(
+    pool_id: &str,
+    raw: &str,
+    local: &[Pool],
+    resumed: bool,
+) -> Result<(), String> {
+    let value = (pools::valid_id(pool_id) && raw.len() <= 262_144)
+        .then(|| serde_json::from_str::<Value>(raw).ok())
+        .flatten()
+        .filter(|value| {
+            value
+                .as_object()
+                .is_some_and(|o| o.get("version") == Some(&json!(1)))
+        });
+    let (Some(value), Some(pool)) = (value, local.iter().find(|pool| pool.id == pool_id)) else {
+        return Err(if resumed {
+            format!("云端跳转服务已经删除，但这个账户的云端存储里还有平台地址副本 {pool_id}，本机没有这组平台地址或副本格式无法确认，为了不误删没有动它。请联系维护的人核对后处理")
+        } else {
+            format!("此账号 KV 中仍有平台地址副本 {pool_id}，但本机没有这组平台地址或副本格式无法确认，停止清理；云端未改动")
+        });
     };
-    value
-        .as_object()
-        .is_some_and(|o| o.get("version") == Some(&json!(1)))
-        && local.iter().any(|pool| pool.id == pool_id)
+    if pools::matching_cloud_value(pool, &value) {
+        return Ok(());
+    }
+    let name = &pool.name;
+    Err(if resumed {
+        format!("云端跳转服务已经删除，但这个账户的云端存储里，平台地址「{name}」和本机的不一样，可能是在别的电脑上改过、本机还是旧的。为了不把云端那份删掉，这次没有删除云端存储。它留着不影响别的账户；要删请联系维护的人核对后处理")
+    } else {
+        format!("这个账户的云端存储里，平台地址「{name}」和本机的不一样，可能是在别的电脑上改过、本机还是旧的。为了不把云端那份删掉，这次没有清理，{CLEANUP_NOTHING_DELETED}。请到改过这组平台地址的那台电脑上，对这个账户点「删除云端短链接服务」；暂时不清理也可以，这些云端资源留着不影响别的账户")
+    })
 }
 
 fn normalize_host(input: &str) -> Result<String, String> {
@@ -1076,6 +1098,25 @@ const BACKUP_POOL_MISSING: &str = "云端缺少备份平台地址";
 fn duplicate_route_message(host: &str, first: &str, second: &str) -> String {
     format!(
         "域名 {host} 上有两条本工具的转发规则（{first}、{second}），没法确定该用哪一条，所以这次没有找回，本机记录没有改动。请联系维护的人处理"
+    )
+}
+/// Recovery stopped at a host this computer lists (no removal on record)
+/// whose route is still there but whose prefix config stayed empty for the
+/// whole `CONFIG_SYNC_WAIT`. Nothing on this computer was changed.
+fn recovery_config_unreadable(host: &str) -> String {
+    format!(
+        "域名 {host} 在本机登记着，云端的转发规则也还在，但等了一分钟还是读不到它的配置，可能是云端还没同步好。为了不让本机丢掉这个域名和它的短链接，这次没有找回，本机没有任何改动。请过几分钟再点一次「从 Cloudflare 找回配置」；如果这个域名确实不要了（比如已经在别的电脑上移除过），请先在本机到「域名管理」对它点「移除域名」，再来找回"
+    )
+}
+/// Adding a domain: the prefix config write got no clear answer and reading
+/// it back right away found nothing yet.
+const ADD_CONFIG_UNCONFIRMED: &str = "这一步没有收到明确的答复，暂时还没法确认这个域名的配置有没有存到云端。请过一两分钟再点一次「添加域名」，会接着把它设好";
+/// A removal stopped before any journal or write: the key list showed this
+/// link but reading its value came back empty.
+fn removal_link_unreadable(domain: &Domain, slug: &str) -> String {
+    format!(
+        "云端的短链接清单里有 {}/{}/{slug}，但这会儿读不到它的内容，可能是云端还没同步好。为了不在云端留下还能打开的短链接，这次没有移除，本机和云端都没有改动。请过一两分钟再点一次「移除域名」",
+        domain.host, domain.prefix
     )
 }
 /// Note on an add-domain record whose undo after a failure did not finish.
@@ -3068,7 +3109,16 @@ impl Backend {
                 }) {
                     return Err("相关账号的监测配置尚未完成，请先恢复".into());
                 }
-                pool.updated = now();
+                // Saving without a change (the way out offered when a cloud
+                // copy went missing) keeps the revision: a new one would make
+                // a backup taken before no longer match the cloud, and would
+                // drop the health records that keep a broken address out.
+                pool.updated = self
+                    .db
+                    .pools
+                    .iter()
+                    .find(|old| pools::same_definition(old, &pool))
+                    .map_or_else(now, |old| old.updated.clone());
                 pool.sync_status.clear();
                 pools::validate_pool(&pool)?;
                 for id in &pool.account_ids {
@@ -4356,7 +4406,9 @@ impl Backend {
     /// Reads the prefix config `c:<host>` of a domain this computer lists.
     /// An empty answer is read again every `CONFIG_SYNC_RETRY` until
     /// `CONFIG_SYNC_WAIT` has passed (a domain added a moment ago); a value
-    /// or a failed read returns at once.
+    /// or a failed read returns at once. The last pause is shortened so that
+    /// one more read happens right at the end of the wait, not up to one
+    /// pause before it.
     async fn read_domain_config_settled(
         &self,
         token: &str,
@@ -4365,16 +4417,17 @@ impl Backend {
         host: &str,
     ) -> Result<Option<String>, CloudError> {
         let key = format!("c:{host}");
-        let started = Instant::now();
+        let deadline = Instant::now() + CONFIG_SYNC_WAIT;
         loop {
             let value = self
                 .cloud
                 .read_value(token, account_id, namespace, &key)
                 .await?;
-            if value.is_some() || started.elapsed() + CONFIG_SYNC_RETRY > CONFIG_SYNC_WAIT {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if value.is_some() || left.is_zero() {
                 return Ok(value);
             }
-            tokio::time::sleep(CONFIG_SYNC_RETRY).await;
+            tokio::time::sleep(left.min(CONFIG_SYNC_RETRY)).await;
         }
     }
 
@@ -4975,9 +5028,13 @@ impl Backend {
                         .await
                     {
                         Ok(Some(value)) if value == config_value => {}
+                        // Empty right after a write is not proof it failed:
+                        // the cloud can take about a minute to show it. A
+                        // later add reuses a config that did land (same
+                        // directory) or writes it again.
                         Ok(None) => {
                             return Err(CloudError {
-                                message: "这一步没有收到明确的答复，查看后发现前缀配置没有写进云端，请再试一次".into(),
+                                message: ADD_CONFIG_UNCONFIRMED.into(),
                                 uncertain: false,
                                 network: false,
                             })
@@ -5027,13 +5084,13 @@ impl Backend {
                         .await
                     {
                         Ok(Some(id)) => id,
-                        Ok(None) => {
-                            return Err(CloudError {
-                                message: "这一步没有收到明确的答复，查看后发现转发规则没有建成，请再试一次".into(),
-                                uncertain: false,
-                                network: false,
-                            })
-                        }
+                        Ok(None) => return Err(CloudError {
+                            message:
+                                "这一步没有收到明确的答复，查看后发现转发规则没有建成，请再试一次"
+                                    .into(),
+                            uncertain: false,
+                            network: false,
+                        }),
                         Err(_) => return Err(error),
                     }
                 }
@@ -5709,6 +5766,9 @@ impl Backend {
                 return Err("不能从已有平台地址直接移除账号，请先删除引用".into());
             }
         }
+        let unchanged = old
+            .as_ref()
+            .is_some_and(|prior| pools::cloud_value(prior) == pools::cloud_value(&pool));
         struct Target {
             account: String,
             label: String,
@@ -5746,8 +5806,11 @@ impl Backend {
                 if let Some(raw) = remote {
                     let value: Value =
                         serde_json::from_str(&raw).map_err(|_| "云端平台地址格式无效")?;
-                    let already_desired =
-                        pending.is_some() && pools::matching_cloud_value(&pool, &value);
+                    // Also a save without a change (same revision kept):
+                    // an account whose copy is already this one is not
+                    // written again; only missing copies are.
+                    let already_desired = (pending.is_some() || unchanged)
+                        && pools::matching_cloud_value(&pool, &value);
                     let owned = already_desired
                         || old.as_ref().is_some_and(|prior| {
                             prior.account_ids.contains(id)
@@ -6516,21 +6579,32 @@ impl Backend {
         if keys.iter().any(|k| !expected.contains(k)) {
             return Err("云端链接清单与本机不同，请先找回再移除".into());
         }
-        // The key list above only serves to refuse keys this computer does
-        // not list. What to delete is read key by key from this computer's
-        // own list, so a key list that lags behind a recent save or delete
-        // neither leaves a link behind nor stops the removal.
+        // The key list above serves to refuse keys this computer does not
+        // list. What to delete is read key by key from this computer's own
+        // list, so a link the key list does not show yet is still deleted.
+        // A key the list shows but whose value reads empty cannot be told
+        // apart from a value the cloud has not caught up with: deleting the
+        // prefix config and route then could leave a link behind that a later
+        // add of this host brings back, so the removal stops before any
+        // journal or write.
         let mut wanted: Vec<&String> = expected.iter().collect();
         wanted.sort();
         let mut saved = Vec::new();
         for key in wanted {
-            if let Some(value) = self
+            match self
                 .cloud
                 .read_value(&token, &domain.account_id, &resources.namespace, key)
                 .await
                 .map_err(problem)?
             {
-                saved.push((key.clone(), value));
+                Some(value) => saved.push((key.clone(), value)),
+                None if keys.contains(key) => {
+                    let slug = key
+                        .strip_prefix(&format!("l:{}:", domain.host))
+                        .unwrap_or(key);
+                    return Err(removal_link_unreadable(&domain, slug));
+                }
+                None => {}
             }
         }
         let config_key = format!("c:{}", domain.host);
@@ -6892,11 +6966,7 @@ impl Backend {
                 .map_err(problem)?
                 .ok_or("检测记录在核对中消失，请重新准备清理")?;
             if let Some(pool_id) = key.strip_prefix("p:") {
-                if !valid_cleanup_pool_copy(pool_id, &raw, &self.db.pools) {
-                    return Err(format!(
-                        "此账号 KV 中仍有平台地址副本 {pool_id}，但本机没有这组平台地址或副本格式无法确认，停止清理；云端未改动"
-                    ));
-                }
+                cleanup_pool_copy_check(pool_id, &raw, &self.db.pools, false)?;
             } else if !valid_cleanup_metadata(key, &raw) {
                 return Err("遗留检测数据格式无法确认，停止清理".into());
             }
@@ -7099,12 +7169,12 @@ impl Backend {
             // The Worker may also have been deleted outside this app after an
             // earlier cleanup stopped before its own delete. Look at the key
             // names once more: a link or prefix config is never deleted here.
-            match self
+            let keys = match self
                 .cloud
                 .list_keys(token, account_id, &resources.namespace, "")
                 .await
             {
-                Ok(keys) if keys.iter().all(|key| cleanup_may_remove_key(key)) => {}
+                Ok(keys) if keys.iter().all(|key| cleanup_may_remove_key(key)) => keys,
                 Ok(_) => {
                     return Err(
                         "云端跳转服务已经删除，但这个账户的云端存储里还有链接或域名记录，为了不误删没有动它。请联系维护的人核对后处理"
@@ -7121,6 +7191,34 @@ impl Backend {
                         e.message
                     ))
                 }
+            };
+            // Platform address copies go with the namespace: each must still
+            // be exactly what this computer's pool library holds, checked
+            // again now (another computer may have saved a newer one since
+            // the earlier run), not taken from that run or the key names.
+            for key in &keys {
+                let Some(pool_id) = key.strip_prefix("p:") else {
+                    continue;
+                };
+                let raw = match self
+                    .cloud
+                    .read_value(token, account_id, &resources.namespace, key)
+                    .await
+                {
+                    Ok(Some(raw)) => raw,
+                    Ok(None) => {
+                        return Err(format!(
+                            "云端跳转服务已经删除，但这个账户云端存储里的平台地址副本 {pool_id} 这会儿读不到内容，为了不误删没有动它。请过一两分钟再点一次「删除云端短链接服务」"
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "{}；Worker 已删除，KV 还没删完。{CLEANUP_RETRY_HINT}",
+                            e.message
+                        ))
+                    }
+                };
+                cleanup_pool_copy_check(pool_id, &raw, &self.db.pools, true)?;
             }
             self.journal_note(journal, "Worker 已删，正在删除 KV")?;
             if let Err(e) = self.cloud.delete(token, &kv_path).await {
@@ -7628,7 +7726,8 @@ impl Backend {
                     .domains
                     .iter()
                     .any(|d| d.host == host && d.account_id == account_id);
-                let config = if listed && !self.has_removal_record(host) {
+                let removing = self.has_removal_record(host);
+                let config = if listed && !removing {
                     self.read_domain_config_settled(&token, account_id, &resources.namespace, host)
                         .await
                 } else {
@@ -7642,6 +7741,13 @@ impl Backend {
                         .await
                 };
                 let Some(raw) = config.map_err(problem)? else {
+                    // Listed here, no removal on record, still empty after
+                    // the wait: most likely the cloud has not caught up yet.
+                    // Skipping would drop the domain and its links from this
+                    // computer when the lists are replaced below.
+                    if listed && !removing {
+                        return Err(recovery_config_unreadable(host));
+                    }
                     // A route whose prefix config is gone is what an
                     // interrupted removal leaves behind. It serves nothing;
                     // skip it and recover the other domains, unless this
@@ -8349,6 +8455,16 @@ fn requested_dns_mode(payload: &Value) -> Result<local_check::DnsMode, String> {
     }
 }
 
+/// `fresh` of `check_link_redirect`: absent means false; anything other than
+/// a boolean is refused rather than guessed.
+fn requested_fresh(payload: &Value) -> Result<bool, String> {
+    match payload.get("fresh") {
+        None => Ok(false),
+        Some(Value::Bool(fresh)) => Ok(*fresh),
+        Some(_) => Err("检查参数无效，请重新检测".into()),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum UpdateAction {
     Check,
@@ -8391,6 +8507,7 @@ async fn dispatch(
             &state,
             field(&payload, "domainId")?,
             field(&payload, "slug")?,
+            requested_fresh(&payload)?,
         )
         .await;
     }
@@ -8623,6 +8740,20 @@ mod tests {
         assert!(lock_backend(&state, "install_update").await.is_ok());
     }
 
+    #[test]
+    fn check_link_redirect_fresh_is_false_unless_a_boolean_says_otherwise() {
+        assert_eq!(requested_fresh(&json!({})), Ok(false));
+        assert_eq!(requested_fresh(&json!({"fresh":false})), Ok(false));
+        assert_eq!(requested_fresh(&json!({"fresh":true})), Ok(true));
+        for wrong in [json!("true"), json!(1), Value::Null, json!({})] {
+            assert_eq!(
+                requested_fresh(&json!({"fresh":wrong})),
+                Err("检查参数无效，请重新检测".to_string()),
+                "{wrong}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn import_rejects_existing_domain_with_different_verified_route() {
         let (server, mut backend, _guard) = fixture().await;
@@ -8731,6 +8862,124 @@ mod tests {
             }
             assert_eq!(backend.database_snapshot(), before);
         }
+    }
+
+    /// The way out the import refusal names works end to end: import fails
+    /// because the cloud copy is missing, the 平台地址 is saved again from its
+    /// 「编辑地址」 form without changes, and the same backup then imports.
+    /// The save keeps the revision (the backup and the health records stay
+    /// valid) and writes only the missing copy; a second unchanged save
+    /// writes nothing.
+    #[tokio::test]
+    async fn import_refused_for_a_missing_pool_copy_imports_after_the_named_way_out() {
+        let (server, mut backend, _dir) = fixture().await;
+        let mut pool = sample_pool();
+        pool.updated = "2026-09-30T00:00:00+00:00".into();
+        pool.sync_status = vec![PoolSyncStatus {
+            account_id: "acct1".into(),
+            status: "synced".into(),
+            message: "已同步".into(),
+        }];
+        backend.db.pools.push(pool.clone());
+        backend.persist().unwrap();
+        mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+        let copy = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let read_copy = copy.clone();
+        Mock::given(method("GET"))
+            .and(path(
+                "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/p%3Apool1",
+            ))
+            .respond_with(
+                move |_: &wiremock::Request| match read_copy.lock().unwrap().clone() {
+                    Some(raw) => ResponseTemplate::new(200).set_body_string(raw),
+                    None => ResponseTemplate::new(404),
+                },
+            )
+            .mount(&server)
+            .await;
+        let write_copy = copy.clone();
+        Mock::given(method("PUT"))
+            .and(path(
+                "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/p%3Apool1",
+            ))
+            .respond_with(move |request: &wiremock::Request| {
+                *write_copy.lock().unwrap() =
+                    Some(String::from_utf8(request.body.clone()).unwrap());
+                ok(json!({}))
+            })
+            .mount(&server)
+            .await;
+        // A backup taken while the copy was there.
+        let backup = json!({"schema":SCHEMA,"accounts":[],"domains":[],"links":[],
+            "pools":[{"id":pool.id,"name":pool.name,"official":pool.official,
+                "candidates":pool.candidates,"updated":pool.updated,
+                "accountIds":pool.account_ids}]})
+        .to_string();
+        let puts = |requests: &[wiremock::Request]| {
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .count()
+        };
+
+        // 1. The import is refused and names the way out.
+        let before = backend.database_snapshot();
+        let error = backend.import_config(&backup).await.unwrap_err();
+        assert!(
+            error.ends_with("请到「平台地址」页点「测试平台地址」的「编辑地址」，不用改内容，直接保存一次，再导入这份备份"),
+            "{error}"
+        );
+        assert_eq!(backend.database_snapshot(), before);
+        assert_eq!(puts(&server.received_requests().await.unwrap()), 0);
+
+        // 2. 「编辑地址」, no change, save: the form sends the 平台地址 as shown.
+        let shown = backend.state()["pools"][0].clone();
+        let plan = backend
+            .prepare_change(&json!({"kind":"save_pool","pool":shown}))
+            .unwrap();
+        backend
+            .dispatch("apply_plan", &json!({"planId":plan["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(backend.db.pools[0].updated, pool.updated);
+        assert_eq!(backend.db.pools[0].sync_status[0].status, "synced");
+        assert!(backend.db.pending_pool_changes.is_empty());
+        assert!(backend.db.pending_operations.is_empty());
+        assert_eq!(
+            copy.lock().unwrap().as_deref(),
+            Some(pools::cloud_value(&pool).to_string().as_str())
+        );
+        assert_eq!(puts(&server.received_requests().await.unwrap()), 1);
+
+        // 3. The same backup now imports.
+        backend.import_config(&backup).await.unwrap();
+        assert_eq!(backend.db.pools.len(), 1);
+        assert_eq!(backend.db.pools[0].updated, pool.updated);
+
+        // 4. Saving again without changes: the copy is already this one.
+        let shown = backend.state()["pools"][0].clone();
+        let plan = backend
+            .prepare_change(&json!({"kind":"save_pool","pool":shown}))
+            .unwrap();
+        backend
+            .dispatch("apply_plan", &json!({"planId":plan["id"]}))
+            .await
+            .unwrap();
+        assert_eq!(puts(&server.received_requests().await.unwrap()), 1);
+        assert_eq!(backend.db.pools[0].updated, pool.updated);
+
+        // 5. A real change still gets a new revision.
+        let mut edited = backend.state()["pools"][0].clone();
+        edited["candidates"][1]["enabled"] = json!(false);
+        let plan = backend
+            .prepare_change(&json!({"kind":"save_pool","pool":edited}))
+            .unwrap();
+        backend
+            .dispatch("apply_plan", &json!({"planId":plan["id"]}))
+            .await
+            .unwrap();
+        assert_ne!(backend.db.pools[0].updated, pool.updated);
+        assert_eq!(puts(&server.received_requests().await.unwrap()), 2);
     }
 
     pub(super) fn url_link(slug: &str, cn: &str, default: &str) -> Link {
@@ -14069,6 +14318,62 @@ mod tests {
         assert!(deletes.iter().any(|p| p.ends_with("h%3Apool1")));
         assert!(!deletes.iter().any(|p| p.ends_with("p%3Apool1")));
         assert!(deletes.last().unwrap().ends_with("/ns1"));
+    }
+
+    /// Another computer saved a newer 平台地址 that this computer has not
+    /// seen: the cloud copy differs from the local one in content or only in
+    /// revision. Cleanup keeps every resource and says which 平台地址 and
+    /// where to finish; nothing changes here or in the cloud.
+    #[tokio::test]
+    async fn cleanup_keeps_resources_when_a_pool_copy_differs_from_this_computer() {
+        for case in ["content", "revision", "enabled"] {
+            let (server, mut backend, _dir) = fixture().await;
+            let mut pool = sample_pool();
+            pool.updated = "2026-09-30T00:00:00+00:00".into();
+            pool.sync_status = vec![PoolSyncStatus {
+                account_id: "acct1".into(),
+                status: "synced".into(),
+                message: "已同步".into(),
+            }];
+            backend.db.pools.push(pool.clone());
+            backend.persist().unwrap();
+            let before = backend.database_snapshot();
+            let before_disk = fs::read(&backend.path).unwrap();
+            let mut newer = pool.clone();
+            match case {
+                "content" => newer.official.prefix = "https://official.example/new/".into(),
+                "revision" => newer.updated = "2026-10-01T00:00:00+00:00".into(),
+                _ => newer.candidates[1].enabled = false,
+            }
+            let copy = pools::cloud_value(&newer).to_string();
+            let store = mount_cleanup_cloud(
+                &server,
+                vec![("p:pool1", copy.clone()), ("h:pool1", cleanup_health())],
+            )
+            .await;
+            let plan = backend
+                .prepare_change(&json!({"kind":"cleanup_account","accountId":"acct1"}))
+                .unwrap();
+            let error = backend
+                .dispatch("apply_plan", &json!({"planId":plan["id"]}))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "这个账户的云端存储里，平台地址「测试平台地址」和本机的不一样，可能是在别的电脑上改过、本机还是旧的。为了不把云端那份删掉，这次没有清理，云端没有删除任何东西。请到改过这组平台地址的那台电脑上，对这个账户点「删除云端短链接服务」；暂时不清理也可以，这些云端资源留着不影响别的账户",
+                "{case}"
+            );
+            assert_eq!(backend.database_snapshot(), before, "{case}");
+            assert_eq!(fs::read(&backend.path).unwrap(), before_disk, "{case}");
+            assert_eq!(store.lock().unwrap().get("p:pool1"), Some(&copy), "{case}");
+            assert!(store.lock().unwrap().contains_key("h:pool1"));
+            assert!(server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method.as_str() == "GET"));
+        }
     }
 
     #[tokio::test]

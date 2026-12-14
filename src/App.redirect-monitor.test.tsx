@@ -31,7 +31,7 @@ it('keeps automatic result separate from manual detection and clears hidden filt
   expect(calls.redirect).toBe(0);
   fireEvent.click(screen.getByRole('checkbox',{name:/未开启/}));
   expect(await within(row).findByText('待复查')).toBeTruthy();
-  expect(await within(screen.getByRole('row',{name:'https://go.example.com/r/healthy'})).findByText('跳转和目标地址正常')).toBeTruthy();
+  expect(await within(screen.getByRole('row',{name:'https://go.example.com/r/healthy'})).findByText('未发现问题')).toBeTruthy();
   expect(within(row).getByText('自动')).toBeTruthy();
   expect(within(row).getByText('手动')).toBeTruthy();
   expect(within(row).getByText('上次巡检',{exact:false})).toBeTruthy();

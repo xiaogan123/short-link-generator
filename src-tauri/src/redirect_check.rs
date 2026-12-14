@@ -93,7 +93,8 @@ fn report(
 }
 
 /// Combines the short-link result with the target results:
-/// a failed short link decides alone; then any failed target; then any
+/// a failed short link decides alone; then any failed target (the message of
+/// an address visitors are sent to now comes before a backup's); then any
 /// unknown part; otherwise everything passed.
 fn compose(
     first: (Outcome, local_check::DnsMode),
@@ -110,7 +111,11 @@ fn compose(
         .find(|item| item.status == ResultStatus::Unknown);
     let (status, part, reason, message) = if status == ResultStatus::Failed {
         (status, Some("redirect"), reason, message.to_string())
-    } else if let Some(first_failed) = failed.first() {
+    } else if let Some(first_failed) = failed
+        .iter()
+        .find(|item| item.primary)
+        .or_else(|| failed.first())
+    {
         let mut message = first_failed.message.clone();
         if failed.len() > 1 {
             message.push_str(&format!("另有 {} 个目标地址也打不开。", failed.len() - 1));
@@ -212,7 +217,10 @@ fn snapshot(backend: &Backend, domain_id: &str, slug: &str) -> Result<RedirectSn
                 } else {
                     "大陆访问地址".into()
                 };
-                targets.push(targets::Target::new(targets::Role::Mainland, &label, url));
+                // Only the first enabled one is where mainland visitors go
+                // now (see `targets` on `primary`).
+                let target = targets::Target::new(targets::Role::Mainland, &label, url);
+                targets.push(if index == 1 { target } else { target.backup() });
             }
             (urls, targets, Some((pool.id.clone(), pool.name.clone())))
         }
@@ -466,10 +474,14 @@ async fn snapshot_within(
     }
 }
 
+/// `fresh` (sent by a manual patrol and by the confirmation of a failure)
+/// asks every target address again instead of using a success from the last
+/// ten minutes.
 pub(super) async fn check_link_redirect(
     state: &AppState,
     domain_id: &str,
     slug: &str,
+    fresh: bool,
 ) -> Result<Value, String> {
     check_link_redirect_with(
         state,
@@ -477,6 +489,7 @@ pub(super) async fn check_link_redirect(
         slug,
         &local_check::target::Network,
         targets::shared_cache(),
+        fresh,
     )
     .await
 }
@@ -487,6 +500,7 @@ async fn check_link_redirect_with(
     slug: &str,
     net: &dyn Connect,
     cache: &targets::Cache,
+    fresh: bool,
 ) -> Result<Value, String> {
     let permit = probe_semaphore().try_acquire();
     let _permit = match permit {
@@ -529,6 +543,7 @@ async fn check_link_redirect_with(
             &snapshot.targets,
             snapshot.pool.as_ref().map(|(_, name)| name.as_str()),
             TARGETS_BUDGET,
+            fresh,
         )
         .await
     };
@@ -876,14 +891,14 @@ mod tests {
         backend.db.links.push(manual_link());
         let state = AppState(Mutex::new(backend));
         let permit = probe_semaphore().try_acquire().unwrap();
-        let busy = check_link_redirect(&state, "domain1", "Ab_1")
+        let busy = check_link_redirect(&state, "domain1", "Ab_1", false)
             .await
             .unwrap();
         assert_eq!(busy["status"], "unknown");
         assert_eq!(busy["reason"], "busy");
         drop(permit);
         let lock = state.0.lock().await;
-        let busy = check_link_redirect(&state, "domain1", "Ab_1")
+        let busy = check_link_redirect(&state, "domain1", "Ab_1", false)
             .await
             .unwrap();
         assert_eq!(busy["reason"], "busy");
@@ -964,7 +979,16 @@ mod tests {
     }
 
     async fn run(state: &AppState, net: &FakeNet, cache: &targets::Cache) -> Value {
-        check_link_redirect_with(state, "domain1", "Ab_1", net, cache)
+        run_fresh(state, net, cache, false).await
+    }
+
+    async fn run_fresh(
+        state: &AppState,
+        net: &FakeNet,
+        cache: &targets::Cache,
+        fresh: bool,
+    ) -> Value {
+        check_link_redirect_with(state, "domain1", "Ab_1", net, cache, fresh)
             .await
             .unwrap()
     }
@@ -1003,10 +1027,11 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(
             targets[0],
-            json!({"role":"official","label":"官网链接","host":"www.example.org","status":"passed",
+            json!({"role":"official","primary":true,"label":"官网链接","host":"www.example.org","status":"passed",
                 "reason":"http_success","message":"官网链接 www.example.org 能正常打开。","dnsMode":"system"})
         );
         assert_eq!(targets[1]["role"], "mainland");
+        assert_eq!(targets[1]["primary"], true);
         assert_eq!(targets[1]["host"], "mirror.example");
         assert_eq!(targets[1]["status"], "failed");
         assert_eq!(targets[1]["dnsMode"], "mainland");
@@ -1149,6 +1174,165 @@ mod tests {
         assert_eq!(cache.len(), 1);
     }
 
+    /// `fresh` (manual patrol, confirming a failure) does not use a success
+    /// from a moment ago: an address that broke since is found. A fresh
+    /// success is still stored, and a fresh failure drops the old success so
+    /// the next ordinary round asks again as well.
+    #[tokio::test]
+    async fn fresh_checks_ask_cached_addresses_again() {
+        let (_cloud, mut backend, _guard) = fixture().await;
+        pool_link_backend(&mut backend, &["mirror.example"]);
+        let state = AppState(Mutex::new(backend));
+        let web = MockServer::start().await;
+        short_link_redirects(&web).await;
+        head(&web, "/www.example.org/join", ResponseTemplate::new(200)).await;
+        Mock::given(method("HEAD"))
+            .and(path("/mirror.example/join"))
+            .respond_with(ResponseTemplate::new(200))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&web)
+            .await;
+        head(&web, "/mirror.example/join", ResponseTemplate::new(404)).await;
+        get(&web, "/mirror.example/join", ResponseTemplate::new(404)).await;
+        let net = FakeNet::new(&web.uri());
+        let cache = targets::Cache::new(Duration::from_secs(600));
+        assert_eq!(run(&state, &net, &cache).await["status"], "passed");
+        assert_eq!(cache.len(), 2);
+        // The mirror broke. An ordinary round still uses the cached success.
+        assert_eq!(run(&state, &net, &cache).await["status"], "passed");
+        assert_eq!(requests_to(&web, "/mirror.example/join").await, 1);
+        // A fresh check asks both addresses again and finds it.
+        let value = run_fresh(&state, &net, &cache, true).await;
+        assert_eq!(value["status"], "failed", "{value}");
+        assert_eq!(value["reason"], "http_missing");
+        assert_eq!(requests_to(&web, "/mirror.example/join").await, 3);
+        assert_eq!(requests_to(&web, "/www.example.org/join").await, 2);
+        // The official success was stored again; the mirror's was dropped.
+        assert_eq!(cache.len(), 1);
+        let value = run(&state, &net, &cache).await;
+        assert_eq!(value["status"], "failed", "{value}");
+        assert_eq!(requests_to(&web, "/www.example.org/join").await, 2);
+        assert_eq!(requests_to(&web, "/mirror.example/join").await, 5);
+    }
+
+    /// Only the first enabled mainland address of a 平台地址 is where mainland
+    /// visitors go now. A later one that is broken still fails the check, but
+    /// its text says it is a backup instead of claiming visitors cannot open
+    /// the link.
+    #[tokio::test]
+    async fn a_broken_backup_address_fails_without_saying_visitors_cannot_open_the_link() {
+        let (_cloud, mut backend, _guard) = fixture().await;
+        pool_link_backend(&mut backend, &["mirror.example", "spare.example"]);
+        let state = AppState(Mutex::new(backend));
+        let web = MockServer::start().await;
+        short_link_redirects(&web).await;
+        head(&web, "/www.example.org/join", ResponseTemplate::new(200)).await;
+        head(&web, "/mirror.example/join", ResponseTemplate::new(200)).await;
+        let net = FakeNet::new(&web.uri());
+        net.fail(
+            "spare.example",
+            DnsMode::Mainland,
+            CheckIssue::PublicDnsNoSuchDomain,
+        );
+        let value = run(&state, &net, &targets::Cache::new(Duration::from_secs(600))).await;
+        assert_eq!(value["status"], "failed", "{value}");
+        assert_eq!(value["part"], "target");
+        let targets = value["targets"].as_array().unwrap();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| (
+                    t["label"].as_str().unwrap(),
+                    t["primary"].as_bool().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("官网链接", true),
+                ("大陆访问地址 1", true),
+                ("大陆访问地址 2", false)
+            ]
+        );
+        assert_eq!(targets[2]["status"], "failed");
+        assert_eq!(
+            value["message"],
+            "大陆访问地址 2 spare.example 的域名已经解析不出来了。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。请到「平台地址」页给「示例平台」换一个能用的大陆访问地址。"
+        );
+        assert!(!value["message"].as_str().unwrap().contains("点这条短链会"));
+    }
+
+    #[test]
+    fn backup_wording_for_each_confirmed_failure_and_primary_first_in_the_summary() {
+        let backup = targets::Target::new(
+            targets::Role::Mainland,
+            "大陆访问地址 2",
+            "https://spare.example/join?code=Code1",
+        )
+        .backup();
+        for kind in [
+            ProbeKind::Unresolvable,
+            ProbeKind::Missing,
+            ProbeKind::ServerError,
+        ] {
+            let found = targets::verdict(&backup, &kind, DnsMode::System, Some("示例平台"));
+            assert_eq!(found.status, ResultStatus::Failed, "{kind:?}");
+            assert!(!found.primary);
+            assert!(
+                found.message.contains("它是排在后面的备用地址"),
+                "{}",
+                found.message
+            );
+            assert!(!found.message.contains("点这条短链会"), "{}", found.message);
+            assert!(
+                found.message.ends_with("换一个能用的大陆访问地址。"),
+                "{}",
+                found.message
+            );
+            let primary = targets::verdict(
+                &target(targets::Role::Mainland),
+                &kind,
+                DnsMode::System,
+                Some("示例平台"),
+            );
+            assert!(primary.primary);
+            assert!(
+                primary.message.contains("大陆访客点这条短链会"),
+                "{}",
+                primary.message
+            );
+        }
+        // Whatever the order, the summary speaks of the address in use.
+        let backup_failed = targets::verdict(
+            &backup,
+            &ProbeKind::Missing,
+            DnsMode::System,
+            Some("示例平台"),
+        );
+        let primary_failed = targets::verdict(
+            &target(targets::Role::Mainland),
+            &ProbeKind::Unresolvable,
+            DnsMode::System,
+            Some("示例平台"),
+        );
+        let first = ((ResultStatus::Passed, "first", "首跳"), DnsMode::System);
+        let value = compose(
+            first,
+            &[backup_failed.clone(), primary_failed.clone()],
+            None,
+        );
+        assert_eq!(value["reason"], primary_failed.reason);
+        assert!(value["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&primary_failed.message));
+        assert!(value["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("另有 1 个目标地址也打不开。"));
+        let value = compose(first, std::slice::from_ref(&backup_failed), None);
+        assert_eq!(value["message"], backup_failed.message);
+    }
+
     #[tokio::test]
     async fn mainland_dns_outage_uses_the_ordinary_lookup_and_official_trouble_is_ignored() {
         let (_cloud, mut backend, _guard) = fixture().await;
@@ -1208,6 +1392,12 @@ mod tests {
         assert_eq!(value["poolId"], Value::Null);
         assert_eq!(value["targets"][0]["label"], "中国大陆打开的网址");
         assert_eq!(value["targets"][1]["label"], "其他地区打开的网址");
+        assert_eq!(value["targets"][0]["primary"], true);
+        assert_eq!(value["targets"][1]["primary"], true);
+        assert!(value["message"]
+            .as_str()
+            .unwrap()
+            .contains("大陆访客点这条短链会打不开"));
         assert!(value["message"]
             .as_str()
             .unwrap()
@@ -1350,6 +1540,7 @@ mod tests {
             &[target(targets::Role::Mainland)],
             None,
             Duration::from_millis(50),
+            false,
         )
         .await;
         assert_eq!(found[0].status, ResultStatus::Unknown);

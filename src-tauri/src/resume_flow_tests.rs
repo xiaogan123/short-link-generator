@@ -21,6 +21,7 @@ const SETTINGS_PATH: &str = "/client/v4/accounts/acct1/workers/scripts/edge-one/
 const MANIFEST_PATH: &str = "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/m%3Aconfig";
 const NAMESPACES_PATH: &str = "/client/v4/accounts/acct1/storage/kv/namespaces";
 const NAMESPACE_PATH: &str = "/client/v4/accounts/acct1/storage/kv/namespaces/ns1";
+const POOL_COPY_PATH: &str = "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/p%3Apool1";
 
 async fn requests(server: &MockServer) -> Vec<Request> {
     server.received_requests().await.unwrap()
@@ -375,27 +376,22 @@ async fn removal_retry_after_some_links_were_deleted_deletes_the_rest() {
     }
 }
 
-/// The key list may lag behind a recent save or delete. What to delete is
-/// read key by key from this computer's own list, so a link the list does
-/// not show yet is still deleted, and a listed key that is already gone does
-/// not stop the removal.
+const GONE_PATH: &str =
+    "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/l%3Aexample.com%3Agone";
+
+/// The key list may lag behind a recent save. What to delete is read key by
+/// key from this computer's own list, so a link the list does not show yet
+/// is still deleted. (A listed key that reads empty stops the removal: see
+/// the next test.)
 #[tokio::test]
 async fn removal_reads_its_own_links_instead_of_trusting_the_key_list() {
-    const GONE_PATH: &str =
-        "/client/v4/accounts/acct1/storage/kv/namespaces/ns1/values/l%3Aexample.com%3Agone";
     let value =
         r#"{"rules":[],"default":"https://example.org/b","updated":"2026-01-01T00:00:00Z"}"#;
     // (keys listed, links that really exist)
-    for (listed, existing) in [
-        (
-            json!([{"name":"l:example.com:short"}]),
-            vec![SHORT_PATH, GONE_PATH],
-        ),
-        (
-            json!([{"name":"l:example.com:short"},{"name":"l:example.com:gone"}]),
-            vec![SHORT_PATH],
-        ),
-    ] {
+    for (listed, existing) in [(
+        json!([{"name":"l:example.com:short"}]),
+        vec![SHORT_PATH, GONE_PATH],
+    )] {
         let (server, mut backend, _guard) = fixture().await;
         backend.db.domains.push(domain());
         for slug in ["short", "gone"] {
@@ -447,6 +443,91 @@ async fn removal_reads_its_own_links_instead_of_trusting_the_key_list() {
         assert!(backend.db.links.is_empty());
         assert!(backend.db.pending_operations.is_empty());
     }
+}
+
+/// The key list shows a link whose value reads empty: either it was deleted
+/// a moment ago or the cloud has not caught up with it. Going on would delete
+/// the prefix config and route and could leave a link behind that a later add
+/// of this host brings back, so the removal stops before any write and keeps
+/// every record. Once the cloud has caught up, one more click finishes.
+#[tokio::test]
+async fn removal_stops_when_a_listed_link_reads_empty_and_finishes_later() {
+    let value =
+        r#"{"rules":[],"default":"https://example.org/b","updated":"2026-01-01T00:00:00Z"}"#;
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    for slug in ["short", "gone"] {
+        backend.db.links.push(url_link(
+            slug,
+            "https://example.org/a",
+            "https://example.org/b",
+        ));
+    }
+    let earlier = vec!["移除域名 example.com (old)：链接删除结果不确定".to_string()];
+    backend.db.pending_operations = earlier.clone();
+    backend.persist().unwrap();
+    let before = backend.database_snapshot();
+    let before_disk = fs::read(&backend.path).unwrap();
+    mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+    mount_owned_domain(&server).await;
+    // `gone` was deleted earlier; the list still shows it until it catches up.
+    let caught_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let list_state = caught_up.clone();
+    Mock::given(method("GET"))
+        .and(path(KEYS_PATH))
+        .and(query_param("prefix", "l:example.com:"))
+        .respond_with(move |_: &Request| {
+            if list_state.load(std::sync::atomic::Ordering::SeqCst) {
+                ok(json!([{"name":"l:example.com:short"}]))
+            } else {
+                ok(json!([{"name":"l:example.com:short"},{"name":"l:example.com:gone"}]))
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(SHORT_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(value))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(GONE_PATH))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    for target in [SHORT_PATH, CONFIG_PATH, ROUTE_PATH] {
+        Mock::given(method("DELETE"))
+            .and(path(target))
+            .respond_with(ok(json!({})))
+            .mount(&server)
+            .await;
+    }
+
+    let error = backend.apply_remove_domain("domain1").await.unwrap_err();
+    assert_eq!(
+        error,
+        "云端的短链接清单里有 example.com/go/gone，但这会儿读不到它的内容，可能是云端还没同步好。为了不在云端留下还能打开的短链接，这次没有移除，本机和云端都没有改动。请过一两分钟再点一次「移除域名」"
+    );
+    assert_eq!(backend.database_snapshot(), before);
+    assert_eq!(fs::read(&backend.path).unwrap(), before_disk);
+    assert_eq!(backend.db.pending_operations, earlier);
+    assert!(writes(&requests(&server).await).is_empty());
+
+    // A minute later the list no longer shows the deleted link.
+    caught_up.store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.apply_remove_domain("domain1").await.unwrap();
+    assert!(backend.db.domains.is_empty());
+    assert!(backend.db.links.is_empty());
+    assert!(backend.db.pending_operations.is_empty());
+    assert!(saved(&backend).domains.is_empty());
+    let requests = requests(&server).await;
+    assert_eq!(count(&requests, "DELETE", SHORT_PATH), 1);
+    assert_eq!(count(&requests, "DELETE", GONE_PATH), 0);
+    assert_eq!(count(&requests, "DELETE", CONFIG_PATH), 1);
+    assert_eq!(count(&requests, "DELETE", ROUTE_PATH), 1);
 }
 
 /// A first removal (config and route still there) whose delete got no clear
@@ -704,6 +785,20 @@ async fn mount_kv_keys(server: &MockServer, keys: ResponseTemplate) {
         .await;
 }
 
+/// The cloud copy `p:pool1` answering with `value`.
+async fn mount_pool_copy(server: &MockServer, value: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(POOL_COPY_PATH))
+        .respond_with(value)
+        .mount(server)
+        .await;
+}
+
+/// The cloud copy of this computer's `pool1`, exactly as saved here.
+fn same_pool_copy(backend: &Backend) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_string(pools::cloud_value(&backend.db.pools[0]).to_string())
+}
+
 fn removable_keys() -> ResponseTemplate {
     ok(json!([{"name":MANIFEST_KEY},{"name":"p:pool1"},{"name":"m:monitor:cursor"}]))
 }
@@ -754,6 +849,7 @@ async fn cleanup_retry_after_worker_was_deleted_deletes_kv_and_finishes() {
     cleanup_started(&mut backend);
     mount_worker_gone(&server, json!([{"id":"ns1","title":"links"}])).await;
     mount_kv_keys(&server, removable_keys()).await;
+    mount_pool_copy(&server, same_pool_copy(&backend)).await;
     Mock::given(method("DELETE"))
         .and(path(NAMESPACE_PATH))
         .respond_with(ok(json!({})))
@@ -786,6 +882,7 @@ async fn cleanup_retry_kv_failure_keeps_records_and_says_one_more_click_finishes
     cleanup_started(&mut backend);
     mount_worker_gone(&server, json!([{"id":"ns1","title":"links"}])).await;
     mount_kv_keys(&server, removable_keys()).await;
+    mount_pool_copy(&server, same_pool_copy(&backend)).await;
     Mock::given(method("DELETE"))
         .and(path(NAMESPACE_PATH))
         .respond_with(ResponseTemplate::new(503))
@@ -1953,4 +2050,174 @@ async fn removal_refused_over_a_missing_config_says_why_and_changes_nothing() {
     assert!(!error.contains("再重新添加"), "{error}");
     assert_eq!(backend.database_snapshot(), before);
     assert!(writes(&requests(&server).await).is_empty());
+}
+
+// ---- R1a: the wait for an empty prefix config ends with one more read -----
+
+/// The last read happens at the end of the wait, not up to one pause before
+/// it, and the wait does not run much past it.
+#[tokio::test]
+async fn config_wait_reads_once_more_right_at_its_end() {
+    let (server, backend, _guard) = fixture().await;
+    let times = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+    let seen = times.clone();
+    Mock::given(method("GET"))
+        .and(path(CONFIG_PATH))
+        .respond_with(move |_: &Request| {
+            seen.lock().unwrap().push(Instant::now());
+            ResponseTemplate::new(404)
+        })
+        .mount(&server)
+        .await;
+    let started = Instant::now();
+    let value = backend
+        .read_domain_config_settled("test-token-value", "acct1", "ns1", "example.com")
+        .await
+        .unwrap();
+    let total = started.elapsed();
+    assert!(value.is_none());
+    let times = times.lock().unwrap().clone();
+    assert!(times.len() >= 2, "{}", times.len());
+    let last = times.last().unwrap().duration_since(started);
+    assert!(last >= CONFIG_SYNC_WAIT, "last read after {last:?}");
+    assert!(
+        total < CONFIG_SYNC_WAIT + Duration::from_secs(1),
+        "{total:?}"
+    );
+}
+
+// ---- R1b: recovery never drops a listed domain it merely cannot read yet --
+
+/// This computer lists the domain, its route is still there and no removal is
+/// on record, but its prefix config (and its link list) still read empty
+/// after the wait. Recovery replaces this account's domains and links, so
+/// skipping the host would drop it here: it stops and changes nothing. A few
+/// minutes later, as the text says, recovery finishes and keeps both.
+#[tokio::test]
+async fn recovery_stops_on_a_listed_domain_whose_config_stays_unreadable() {
+    let (server, mut backend, _guard) = fixture().await;
+    backend.db.domains.push(domain());
+    let link = url_link("short", "https://example.org/a", "https://example.org/b");
+    backend.db.links.push(link.clone());
+    backend.db.pending_operations = vec!["保存链接 example.com / short (a)：结果不确定".into()];
+    backend.persist().unwrap();
+    let before = backend.database_snapshot();
+    let before_disk = fs::read(&backend.path).unwrap();
+    mount_recovery_without_pool(&server, false).await;
+    let caught_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let config_state = caught_up.clone();
+    Mock::given(method("GET"))
+        .and(path(CONFIG_PATH))
+        .respond_with(move |_: &Request| {
+            if config_state.load(std::sync::atomic::Ordering::SeqCst) {
+                ResponseTemplate::new(200).set_body_string(r#"{"prefix":"go"}"#)
+            } else {
+                ResponseTemplate::new(404)
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let list_state = caught_up.clone();
+    Mock::given(method("GET"))
+        .and(path(KEYS_PATH))
+        .and(query_param("prefix", "l:example.com:"))
+        .respond_with(move |_: &Request| {
+            if list_state.load(std::sync::atomic::Ordering::SeqCst) {
+                ok(json!([{"name":"l:example.com:short"}]))
+            } else {
+                ok(json!([]))
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(SHORT_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(kv_link(&link)))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let error = backend.recover_account("acct1").await.unwrap_err();
+    assert_eq!(error, recovery_config_unreadable("example.com"));
+    assert_eq!(
+        error,
+        "域名 example.com 在本机登记着，云端的转发规则也还在，但等了一分钟还是读不到它的配置，可能是云端还没同步好。为了不让本机丢掉这个域名和它的短链接，这次没有找回，本机没有任何改动。请过几分钟再点一次「从 Cloudflare 找回配置」；如果这个域名确实不要了（比如已经在别的电脑上移除过），请先在本机到「域名管理」对它点「移除域名」，再来找回"
+    );
+    assert_eq!(backend.database_snapshot(), before);
+    assert_eq!(fs::read(&backend.path).unwrap(), before_disk);
+    let first = requests(&server).await;
+    assert!(writes(&first).is_empty());
+    // It waited before stopping.
+    assert!(count(&first, "GET", CONFIG_PATH) >= 2);
+
+    caught_up.store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.recover_account("acct1").await.unwrap();
+    assert_eq!(backend.db.domains.len(), 1);
+    assert_eq!(backend.db.domains[0].host, "example.com");
+    assert_eq!(backend.db.domains[0].route_id, "route1");
+    assert_eq!(backend.db.links.len(), 1);
+    assert_eq!(backend.db.links[0].slug, "short");
+    assert_eq!(backend.db.links[0].domain_id, backend.db.domains[0].id);
+    assert_eq!(saved(&backend).domains.len(), 1);
+    assert!(writes(&requests(&server).await).is_empty());
+}
+
+// ---- R3: a resumed cleanup checks each platform address copy again --------
+
+/// The Worker is already deleted. Before the namespace goes, each `p:` copy
+/// must still be exactly this computer's 平台地址: a newer one saved on another
+/// computer, or one that cannot be read right now, keeps the namespace.
+#[tokio::test]
+async fn cleanup_retry_keeps_the_namespace_when_a_pool_copy_is_not_this_computers() {
+    for case in ["content", "revision", "unreadable"] {
+        let (server, mut backend, _guard) = fixture().await;
+        cleanup_started(&mut backend);
+        let before = backend.database_snapshot();
+        let before_disk = fs::read(&backend.path).unwrap();
+        mount_worker_gone(&server, json!([{"id":"ns1","title":"links"}])).await;
+        mount_kv_keys(&server, removable_keys()).await;
+        let mut newer = backend.db.pools[0].clone();
+        match case {
+            "content" => newer.candidates[0].prefix = "https://other.example/path/".into(),
+            "revision" => newer.updated = "2030-01-01T00:00:00+00:00".into(),
+            _ => {}
+        }
+        mount_pool_copy(
+            &server,
+            if case == "unreadable" {
+                ResponseTemplate::new(404)
+            } else {
+                ResponseTemplate::new(200).set_body_string(pools::cloud_value(&newer).to_string())
+            },
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(NAMESPACE_PATH))
+            .respond_with(ok(json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let error = backend.apply_cleanup("acct1").await.unwrap_err();
+        if case == "unreadable" {
+            assert_eq!(
+                error,
+                "云端跳转服务已经删除，但这个账户云端存储里的平台地址副本 pool1 这会儿读不到内容，为了不误删没有动它。请过一两分钟再点一次「删除云端短链接服务」"
+            );
+        } else {
+            assert_eq!(
+                error,
+                "云端跳转服务已经删除，但这个账户的云端存储里，平台地址「测试平台地址」和本机的不一样，可能是在别的电脑上改过、本机还是旧的。为了不把云端那份删掉，这次没有删除云端存储。它留着不影响别的账户；要删请联系维护的人核对后处理",
+                "{case}"
+            );
+        }
+        assert_eq!(backend.database_snapshot(), before, "{case}");
+        assert_eq!(fs::read(&backend.path).unwrap(), before_disk, "{case}");
+        assert!(writes(&requests(&server).await).is_empty(), "{case}");
+        assert!(!mock_key_mutations()
+            .lock()
+            .unwrap()
+            .contains(&"delete:selftest:acct1".to_string()));
+    }
 }

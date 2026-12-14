@@ -12,6 +12,13 @@
 //!
 //! Official sites are often unreachable from mainland networks; counting
 //! that would mark every link and the patrol would stop being read.
+//!
+//! `primary` marks the address visitors are sent to now: the official link,
+//! a manual link's mainland address, and the first enabled mainland address
+//! of a 平台地址 (without fresh health records the cloud redirect service
+//! uses only that one). A later enabled address is a backup: still checked
+//! and still `failed` when broken, but its text does not say visitors cannot
+//! open the link.
 use super::ResultStatus;
 use crate::local_check::{
     target::{self, Connect, ProbeKind, Resolution},
@@ -64,6 +71,7 @@ pub(super) struct Target {
     pub role: Role,
     pub label: String,
     pub url: String,
+    pub primary: bool,
 }
 
 impl Target {
@@ -72,7 +80,14 @@ impl Target {
             role,
             label: label.into(),
             url: url.into(),
+            primary: true,
         }
+    }
+    /// A later enabled mainland address of a 平台地址: visitors are not sent
+    /// there while the first one works.
+    pub(super) fn backup(mut self) -> Self {
+        self.primary = false;
+        self
     }
     fn host(&self) -> String {
         url::Url::parse(&self.url)
@@ -85,6 +100,7 @@ impl Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Checked {
     pub role: Role,
+    pub primary: bool,
     pub label: String,
     pub host: String,
     pub status: ResultStatus,
@@ -97,6 +113,7 @@ impl Checked {
     pub(super) fn to_json(&self) -> Value {
         json!({
             "role": self.role.as_str(),
+            "primary": self.primary,
             "label": self.label,
             "host": self.host,
             "status": self.status.as_str(),
@@ -140,6 +157,9 @@ impl Cache {
             }
             None => None,
         }
+    }
+    fn forget(&self, key: &CacheKey) {
+        self.lock().remove(key);
     }
     fn store(&self, key: CacheKey, mode: DnsMode) {
         let now = Instant::now();
@@ -215,20 +235,32 @@ pub(super) fn verdict(
         (Role::Official, Some(pool)) => format!("请到「平台地址」页检查「{pool}」的官网链接。"),
         (_, None) => "请编辑这条短链接，换一个能用的网址。".into(),
     };
+    // What a confirmed failure means for visitors: for a backup address,
+    // nothing now, but there is one address fewer to switch to.
+    let effect = |now: &str| {
+        if target.primary {
+            format!("，{who}点这条短链会{now}。")
+        } else {
+            "。它是排在后面的备用地址，平常大陆访客不会被带到这里；但排在前面的地址出问题时，就换不到它了。".to_string()
+        }
+    };
     let mut reason = target::reason(kind);
     let (status, message) = match (kind, target.role) {
         (ProbeKind::Success, _) => (ResultStatus::Passed, format!("{name} 能正常打开。")),
         (ProbeKind::Unresolvable, _) => (
             ResultStatus::Failed,
-            format!("{name} 的域名已经解析不出来了，{who}点这条短链会打不开。{fix}"),
+            format!("{name} 的域名已经解析不出来了{}{fix}", effect("打不开")),
         ),
         (ProbeKind::Missing, _) => (
             ResultStatus::Failed,
-            format!("{name} 打开后显示页面不存在，{who}点这条短链会看到出错的页面。{fix}"),
+            format!(
+                "{name} 打开后显示页面不存在{}{fix}",
+                effect("看到出错的页面")
+            ),
         ),
         (ProbeKind::ServerError, Role::Mainland) => (
             ResultStatus::Failed,
-            format!("{name} 的网站服务器报错，{who}点这条短链会打不开。{fix}"),
+            format!("{name} 的网站服务器报错{}{fix}", effect("打不开")),
         ),
         (ProbeKind::ServerError, Role::Official) => (
             ResultStatus::Unknown,
@@ -254,6 +286,7 @@ pub(super) fn verdict(
     };
     Checked {
         role: target.role,
+        primary: target.primary,
         label: target.label.clone(),
         host,
         status,
@@ -263,15 +296,22 @@ pub(super) fn verdict(
     }
 }
 
+/// `fresh` (a manual patrol or the confirmation of a failure) asks the
+/// address even when it opened a moment ago; a success still goes into the
+/// cache for later ordinary rounds, and any other answer drops an older
+/// success, so those rounds ask again too.
 async fn check_one(
     net: &dyn Connect,
     cache: &Cache,
     target: &Target,
     pool_name: Option<&str>,
+    fresh: bool,
 ) -> Checked {
     let key = (target.role.resolution_key(), target.url.clone());
-    if let Some(mode) = cache.get(&key) {
-        return verdict(target, &ProbeKind::Success, mode, pool_name);
+    if !fresh {
+        if let Some(mode) = cache.get(&key) {
+            return verdict(target, &ProbeKind::Success, mode, pool_name);
+        }
     }
     let probe = tokio::time::timeout(
         TARGET_BUDGET,
@@ -289,17 +329,21 @@ async fn check_one(
     };
     if kind == ProbeKind::Success {
         cache.store(key, mode);
+    } else {
+        cache.forget(&key);
     }
     verdict(target, &kind, mode, pool_name)
 }
 
 /// Checks every target within `budget`; one still running then is unknown.
+/// `fresh` skips cached successes (see `check_one`).
 pub(super) async fn check_all(
     net: &dyn Connect,
     cache: &Cache,
     targets: &[Target],
     pool_name: Option<&str>,
     budget: Duration,
+    fresh: bool,
 ) -> Vec<Checked> {
     let deadline = tokio::time::Instant::now() + budget;
     // Boxed up front: a lazily mapping closure here would make the command's
@@ -308,7 +352,7 @@ pub(super) async fn check_all(
         .iter()
         .enumerate()
         .map(|(index, target)| {
-            Box::pin(async move { (index, check_one(net, cache, target, pool_name).await) })
+            Box::pin(async move { (index, check_one(net, cache, target, pool_name, fresh).await) })
                 as BoxFuture<'_, (usize, Checked)>
         })
         .collect();

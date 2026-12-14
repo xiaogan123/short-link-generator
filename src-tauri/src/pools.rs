@@ -159,6 +159,16 @@ pub fn matching_cloud_value(pool: &Pool, remote: &Value) -> bool {
     remote == &cloud_value(pool)
 }
 
+/// Same name, official link and mainland addresses (order and enabled flags
+/// included); the revision is not compared. Saving such a pool again keeps
+/// its revision: the cloud copy and the health records keyed to it stay
+/// valid, and a backup taken before still matches.
+pub fn same_definition(a: &Pool, b: &Pool) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && json!([a.official, a.candidates]) == json!([b.official, b.candidates])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

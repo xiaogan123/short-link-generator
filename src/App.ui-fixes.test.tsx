@@ -564,7 +564,7 @@ it('says the cloud may take a minute when a confirmation waits long',async()=>{
     expect(within(review).getByRole('button',{name:'正在提交…'})).toBeTruthy();
     expect(within(review).queryByText(/有时要等一分钟左右/)).toBeNull();
     await act(async()=>{vi.advanceTimersByTime(8000);});
-    expect(within(review).getByText('还在等云端答复，有时要等一分钟左右，请稍候，不用重复点。')).toBeTruthy();
+    expect(within(review).getByText('还在处理，有时要等一分钟左右，请稍候，不用重复点。')).toBeTruthy();
     await act(async()=>release());
     await waitFor(()=>expect(screen.queryByRole('dialog',{name:'保存短链接'})).toBeNull());
     expect(screen.queryByText(/有时要等一分钟左右/)).toBeNull();

@@ -92,6 +92,7 @@ function makePlan(title: string, steps: string[], warnings: string[], action: st
 function previewDispatch(action: Action, payload: Record<string, unknown>): unknown {
   if (action === 'get_state') return clone();
   if (action === 'check_link_redirect') {
+    // `fresh` (skip the success cache) is accepted and ignored: the preview has no cache.
     const link = local.links.find(item => item.domainId === payload.domainId && item.slug === payload.slug);
     if (!link) return {status:'unknown',message:'示例链接已不存在。',reason:'link_missing',checkedAt:now(),dnsMode:'system'} satisfies RedirectCheck;
     const params = new URLSearchParams(window.location.search);

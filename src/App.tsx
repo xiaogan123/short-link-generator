@@ -419,7 +419,7 @@ export default function App() {
   const redirectMonitor = useRedirectMonitor({state,ready:!loading && !loadFailed,paused:busy || updates.checking || !!updateStatus});
   // The alert window waits for any other window or running operation.
   const openDialogs = useOpenDialogCount();
-  const monitorAlert = useMonitorAlertPopup({alerts:redirectMonitor.alerts,alertKeys:redirectMonitor.alertKeys,blocked:openDialogs > 0 || busy});
+  const monitorAlert = useMonitorAlertPopup({alerts:redirectMonitor.alerts,unresolved:redirectMonitor.unresolved,blocked:openDialogs > 0 || busy});
   const monitorBanner = monitorBannerText({...redirectMonitor.summary,alertTarget:redirectMonitor.alerts.filter(alert => alert.record.part === "target").length});
   function openAttentionList() {
     setPage('links');setAttentionOnly(true);setSearch('');setFilter('all');setAttentionViewRequest(value => value + 1);
@@ -3862,7 +3862,7 @@ export default function App() {
           }
         >
           {applySlow && (
-            <p className="modal-paragraph" aria-live="polite">还在等云端答复，有时要等一分钟左右，请稍候，不用重复点。</p>
+            <p className="modal-paragraph" aria-live="polite">还在处理，有时要等一分钟左右，请稍候，不用重复点。</p>
           )}
           <div className="plan-summary">
             <div className="plan-details">

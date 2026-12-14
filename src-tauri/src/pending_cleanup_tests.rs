@@ -1097,10 +1097,7 @@ async fn uncertain_config_write_is_read_back_before_deciding() {
                 assert!(backend.db.pending_operations.is_empty());
             }
             "missing" => {
-                assert_eq!(
-                    result.unwrap_err(),
-                    "这一步没有收到明确的答复，查看后发现前缀配置没有写进云端，请再试一次"
-                );
+                assert_eq!(result.unwrap_err(), ADD_CONFIG_UNCONFIRMED);
                 assert!(!posted);
                 assert!(backend.db.domains.is_empty());
                 assert!(backend.db.pending_operations.is_empty(), "{case}");
@@ -1114,6 +1111,82 @@ async fn uncertain_config_write_is_read_back_before_deciding() {
             }
         }
         assert!(!all.iter().any(|r| r.method.as_str() == "DELETE"), "{case}");
+    }
+}
+
+/// The text after an unclear config write that reads back empty says to add
+/// the domain again in a minute or two. That works both when the write did
+/// land (the cloud just showed it late: the config is reused, not written
+/// twice) and when it did not (it is written again).
+#[tokio::test]
+async fn add_again_after_an_unconfirmed_config_write_finishes_the_domain() {
+    for lands in [true, false] {
+        let (server, mut backend, _guard) = fixture().await;
+        mount_domain_checks(&server, json!([])).await;
+        mount_resource(&server, include_str!("../../edge/worker.mjs")).await;
+        mount_host_links(&server, ok(json!([]))).await;
+        let stored = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let visible = Arc::new(AtomicBool::new(false));
+        let first_put = Arc::new(AtomicBool::new(true));
+        let (put_store, put_first) = (stored.clone(), first_put.clone());
+        Mock::given(method("PUT"))
+            .and(path(CONFIG_PATH))
+            .respond_with(move |request: &Request| {
+                if put_first.swap(false, Ordering::SeqCst) {
+                    if lands {
+                        *put_store.lock().unwrap() = Some(request.body.clone());
+                    }
+                    return ResponseTemplate::new(503);
+                }
+                *put_store.lock().unwrap() = Some(request.body.clone());
+                ok(json!({}))
+            })
+            .mount(&server)
+            .await;
+        let (get_store, get_visible) = (stored.clone(), visible.clone());
+        Mock::given(method("GET"))
+            .and(path(CONFIG_PATH))
+            .respond_with(move |_: &Request| match get_store.lock().unwrap().clone() {
+                Some(body) if get_visible.load(Ordering::SeqCst) => {
+                    ResponseTemplate::new(200).set_body_raw(body, "application/json")
+                }
+                _ => ResponseTemplate::new(404),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(ROUTES_PATH))
+            .respond_with(ok(json!({"id":"route-new"})))
+            .mount(&server)
+            .await;
+
+        let error = add_example_domain(&mut backend).await.unwrap_err();
+        assert_eq!(error, ADD_CONFIG_UNCONFIRMED);
+        assert!(
+            error.contains("请过一两分钟再点一次「添加域名」"),
+            "{error}"
+        );
+        assert!(backend.db.domains.is_empty());
+        assert!(backend.db.pending_operations.is_empty());
+
+        // A minute later the cloud shows what it holds; the user adds again.
+        visible.store(true, Ordering::SeqCst);
+        add_example_domain(&mut backend).await.unwrap();
+        assert_eq!(backend.db.domains.len(), 1, "lands {lands}");
+        assert_eq!(backend.db.domains[0].route_id, "route-new");
+        assert!(backend.db.pending_operations.is_empty());
+        assert_eq!(saved(&backend).domains.len(), 1);
+        let all = requests(&server).await;
+        let config_puts = all
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT" && r.url.path() == CONFIG_PATH)
+            .count();
+        assert_eq!(config_puts, if lands { 1 } else { 2 }, "lands {lands}");
+        assert_eq!(
+            stored.lock().unwrap().as_deref(),
+            Some(br#"{"prefix":"go"}"#.as_slice())
+        );
+        assert!(!all.iter().any(|r| r.method.as_str() == "DELETE"));
     }
 }
 

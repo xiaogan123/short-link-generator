@@ -19,8 +19,14 @@ export type UpdateCancellation = {status:'cancel_requested';message:string};
 export type UpdateStatus = { status: 'unavailable' | 'up_to_date' | 'available' | 'installed'; currentVersion?: string; version?: string; notes?: string };
 export type Action = 'get_state' | 'token_template' | 'import_token' | 'rename_account' | 'remove_account' | 'refresh_accounts' | 'refresh_domains' | 'prepare_domain' | 'prepare_domain_dns' | 'prepare_change' | 'apply_plan' | 'selftest_link' | 'export_config' | 'import_config' | 'check_update' | 'install_update' | 'cancel_update' | 'prepare_monitor' | 'disable_monitor' | 'resume_monitor' | 'check_link_targets' | 'check_pool_health' | 'get_link_stats' | 'get_stats_center' | 'get_click_protection' | 'check_link_redirect';
 export type DnsMode = 'system'|'public'|'mainland';
-/** One target address checked by the automatic patrol. Only the host is reported, never the full address. */
-export type RedirectTargetCheck = {role:'mainland'|'official';label:string;host:string;status:'passed'|'failed'|'unknown';reason:string;message:string;dnsMode:DnsMode};
+/**
+ * One target address checked by the automatic patrol. Only the host is reported, never the full address.
+ * `primary`: the address visitors use now (the first enabled mainland address; always true for the
+ * official link). Older backends omit it, which reads as primary.
+ */
+export type RedirectTargetCheck = {role:'mainland'|'official';label:string;host:string;status:'passed'|'failed'|'unknown';reason:string;message:string;dnsMode:DnsMode;primary?:boolean};
+/** Payload of `check_link_redirect`. `fresh` skips the backend's short-lived cache of addresses that opened fine. */
+export type RedirectCheckRequest = {domainId:string;slug:string;fresh?:true};
 /** `part` says where a problem is: the short link's own redirect, or one of its target addresses. */
 export type RedirectCheck = {status:'passed'|'failed'|'unknown';message:string;reason?:string;checkedAt:string;dnsMode:DnsMode;part?:'redirect'|'target'|null;targets?:RedirectTargetCheck[];poolId?:string|null;poolName?:string|null};
 
